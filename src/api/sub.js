@@ -202,9 +202,16 @@ export async function handleSub(request, env) {
   if (!edgeRate.allowed) return jsonResponse({ error: edgeRate.error }, edgeRate.status);
 
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  // P-19: 默认运营商与主路径同口径——子域名 → Pages SUB_DEFAULT_ISP → China Probe 写入 KV 的 defaultIsp
-  const edgeProbeState = await readProbeState(env.SUB_KV);
-  const edgeIsp = ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP) || normalizeIsp(edgeProbeState?.defaultIsp);
+  // P-19: 默认运营商与主路径同口径——子域名 → Pages SUB_DEFAULT_ISP → China Probe 写入 KV 的 defaultIsp。
+  // P-09 回退修：子域名或 SUB_DEFAULT_ISP 已给出运营商时缓存键不依赖探测状态，先算键查缓存，
+  // 命中直接返回、不读 CN_PROBE_STATE；只有算不出键（须靠 defaultIsp 派生）时才先读，
+  // 回退快照需要的探测状态也推迟到真正回退时再读，未命中路径口径不变。
+  let edgeProbeState = null;
+  let edgeIsp = ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP);
+  if (!edgeIsp) {
+    edgeProbeState = await readProbeState(env.SUB_KV);
+    edgeIsp = normalizeIsp(edgeProbeState?.defaultIsp);
+  }
   const cacheKey = edgeCacheKey(url, edgeIsp);
   if (cache) {
     try {
@@ -222,6 +229,7 @@ export async function handleSub(request, env) {
     response = null;
   }
   if (!response || !response.ok) {
+    if (!edgeProbeState) edgeProbeState = await readProbeState(env.SUB_KV);
     response = await edgeSnapshotResponse(env, edgeIsp, edgeProbeState);
   }
   if (cache && response.ok) {

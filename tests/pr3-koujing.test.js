@@ -14,6 +14,7 @@ import { readKvValue, writeKvValue } from "../scripts/lib/kv.js";
 import { insertFeedback, loadFeedback } from "../src/api/speedtest-db.js";
 import { loadIpEntries, saveIpFeedback } from "../src/api/ip-feedback.js";
 import { buildUpdatePayload } from "../scripts/update-kv.js";
+import { installFakeCaches } from "./helpers/fakes.js";
 
 // 本文件共享的小 fake：Map KV、慢读 KV（放大读-改-写竞态窗口）、只够 load 路径用的 D1 桩
 function mapKv(entries = []) {
@@ -433,4 +434,36 @@ test("P-20 legacy retained list without its own stamp is not renewed by the merg
   assert.deepEqual(snapshotList(merged, "all", { now: Date.parse(freshAt) }), []);
   const roundTripped = JSON.parse(JSON.stringify(merged));
   assert.deepEqual(snapshotList(roundTripped, "all", { now: Date.parse(freshAt) }), []);
+});
+
+test("P-09 edge cache hit on fixed-ISP subdomain does not read CN_PROBE_STATE", async () => {
+  const fake = installFakeCaches();
+  try {
+    let probeReads = 0;
+    const data = new Map([
+      ["BEST_IPS", JSON.stringify([{ address: "151.1.1.1", port: 443, colo: "HKG" }])],
+      ["CN_PROBE_STATE", JSON.stringify({ defaultIsp: "CU" })],
+    ]);
+    const env = subEnv([]);
+    env.SUB_KV = {
+      async get(key) { if (key === "CN_PROBE_STATE") probeReads += 1; return data.get(key) ?? null; },
+      async put(key, value) { data.set(key, value); },
+    };
+    const edgeReqCt = () => new Request("https://ct.example.com/sub?host=example.com&uuid=00000000-0000-4000-8000-000000000000", {
+      headers: { "User-Agent": "edgetunnel/2.3.1", "cf-connecting-ip": "203.0.113.201" },
+    });
+    const first = await handleSub(edgeReqCt(), env);
+    assert.equal(first.status, 200);
+    const firstText = await first.text();
+    assert.ok(firstText.length > 0);
+    assert.equal(fake.store.size, 1, "first response should be stored in edge cache");
+    const readsAfterFirst = probeReads;
+    assert.ok(readsAfterFirst >= 1, "cache-miss path should have read probe state (harness sanity)");
+    const second = await handleSub(edgeReqCt(), env);
+    assert.equal(second.status, 200);
+    assert.equal(await second.text(), firstText);
+    assert.equal(probeReads - readsAfterFirst, 0, "edge cache hit must not read CN_PROBE_STATE");
+  } finally {
+    fake.restore();
+  }
 });
