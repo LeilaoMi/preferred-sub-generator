@@ -23,7 +23,7 @@
 | `isp` | `ct` / `cu` / `cm` 只用该运营商的国内实测排序；`all` 强制三网综合。缺省时依次看子域名、`SUB_DEFAULT_ISP` |
 | `n` | 节点数，最多 50 |
 | `ip6=1` | 在末尾追加 IPv6 独立池（未实测，不占 `n` 名额） |
-| `colo` | 只保留指定落地机房，逗号分隔（最多 10 个），`auto` 表示请求者当前接入点；无匹配时回退全量 |
+| `colo` | 只保留指定落地机房，逗号分隔（最多 10 个），`auto` 表示请求者当前接入点；`/sub` 无匹配返回 503 `COLO_NO_MATCH`（不再回退全量），`/best` 则回退并在 `filter.fallback` 标明；edgetunnel 探测豁免此显式失败 |
 | `rank=off` | 关闭按实测排序，按候选池原顺序输出 |
 | `mode=sample` | 从候选池加权随机抽样（有实测的权重更高）；其他 `mode` 值返回 400 |
 | `wrap` | `v2rayng` / `base64` 输出按固定宽度换行 |
@@ -32,9 +32,9 @@
 
 响应头带 `Subscription-Userinfo`（象征值，避免客户端显示空白）和 `Profile-Update-Interval: 6`。
 
-**edgetunnel 探测旁路**：请求同时满足 `host=example.com`、`uuid=00000000-0000-4000-8000-000000000000`、UA 含 `edgetunnel` 时，免 token 返回 base64 占位订阅（最多 30 个节点），按「子域名 → Pages `SUB_DEFAULT_ISP` → China Probe 写入 KV 的默认运营商」决定排序用的运营商，在边缘缓存 5 分钟；生成失败时退回国内快照，始终返回 200。
+**edgetunnel 探测旁路**：请求同时满足 `host=example.com`、`uuid=00000000-0000-4000-8000-000000000000`、UA 含 `edgetunnel` 时，免 token 返回 base64 占位订阅（最多 30 个节点），按「子域名 → Pages `SUB_DEFAULT_ISP` → China Probe 写入 KV 的默认运营商」决定排序用的运营商，在边缘缓存 5 分钟；生成失败时退回国内快照（同样过落地白名单与默认运营商口径）；快照过滤后为空时返回 503 `NO_AVAILABLE_NODES` 且不缓存，不再返回可缓存 5 分钟的 200 空正文。
 
-错误码：`NO_AVAILABLE_NODES`（503）、`UNSUPPORTED_MODE`（400）、`UNSUPPORTED_TRANSPORT`（400，非 ws 节点）、`UNSUPPORTED_SUBSCRIPTION_TYPE`（400）。
+错误码：`NO_AVAILABLE_NODES`（503，无可用节点：落地白名单下全判死或快照为空）、`COLO_NO_MATCH`（503，`/sub` 的 `colo` 零命中）、`UNSUPPORTED_MODE`（400）、`UNSUPPORTED_TRANSPORT`（400，非 ws 节点）、`UNSUPPORTED_SUBSCRIPTION_TYPE`（400）。
 
 ### `GET /best`
 
@@ -44,14 +44,14 @@
 |---|---|
 | `n` | 默认 20，最多 50；`rank=off` 时最多 300 |
 | `rank=off` | 不按实测重排（`probe-ips.js --pool` 用它拉全量池） |
-| `version` | 读取历史版本，`last` 为最近一次快照 |
+| `version` | 读取历史版本：短 id（如 `20260603T000000Z`）、完整键名 `BEST_IPS_<短id>` 或 `last`（最近一次快照）；其余值返回 400 `INVALID_VERSION`，日期时间分量不合法也拒绝；对应快照缺失或内容损坏时降级为空列表。只有 `/best` 接受 `version`，`/sub` 无此参数 |
 | `colo` | 同 `/sub`，带上时返回 `filter` 说明命中情况 |
 
-返回 `nodes`、`total`、`version`、`measured`（带实测的节点数），以及可能的 `droppedUnreachable`、`filter`。
+返回 `nodes`、`total`、`version`、`measured`（带实测的节点数），以及可能的 `droppedUnreachable`、`filter`。节点实测字段中，来自国内快照兜底（非本轮实测）的延迟带 `userRttStale: true`，订阅节点名显示「快照」而非「实测」。
 
 ### `GET /versions`
 
-鉴权同 `/sub`。返回最近的 `BEST_IPS_*` 版本索引，`n` 默认 30、最多 100。默认保留 30 个版本。
+鉴权同 `/sub`。返回最近的 `BEST_IPS_*` 版本索引，`n` 默认 30、最多 100。默认保留 30 个版本。新返回形状：`{versions: [{key, version, ...}], total}`——每项 `key` 为完整键名（如 `BEST_IPS_20260603T000000Z`），`version` 为短 id，可直接拼 `/best?version=<version>`；写入端存的完整键名字符串与旧对象条目（保留其 `updatedAt`/`total` 等已有字段）统一归一为此形状，非法条目丢弃。
 
 ### `GET /status`
 
@@ -159,6 +159,8 @@
 - `cmliu*` 反代源在美国大多连不上，跳过初筛直接进 `CN_PENDING_IPS`。
 - `relay-*` 源在美国测 443 的 trace（SNI 优先用 `VLESS_SNI`，没配用 `VLESS_HOST`），存活且落地在 `SUB_LANDING` 内的按「西海岸优先、再按延迟」排在 `CN_PENDING_IPS` 前面。
 - `scrape` 源丢弃的 IPv6 行数记进该源健康的 `droppedIpv6`（只计数，不影响收录）；`1.1.1.1:443` 这类 IPv4:port 不计入。
+- 候选地址为非公网 IP 字面量（私网、保留、组播、文档段，含 IPv4-mapped 形式）时在入门过滤丢弃，并计入该源的 `dropped.nonPublic`；主机名不受此规则影响（不做 DNS 解析后校验）。
+- 本地 relay 源按日期命名的快照只保留最近若干份（见脚本内部参数 `RELAY_SNAPSHOT_KEEP`，默认 3），无日期文件全保留，被裁掉的文件名记进源健康的 `droppedFiles`。
 - 只有国内实测通过的待验证 IP 才会进入订阅。
 
 ## 脚本
@@ -205,5 +207,6 @@
 | `REQUIRE_CF_RAY` | `1` | 初筛要求返回 `cf-ray` |
 | `ALLOW_TCP_ONLY` | `0` | 允许只 TCP 可达的结果 |
 | `VERSION_RETENTION` | `30` | 保留的版本快照数 |
+| `RELAY_SNAPSHOT_KEEP` | `3` | 本地 relay 源只读最近 N 份日期快照（无日期文件全保留）；单个源也可配 `keepSnapshots` |
 | `KV_TITLE` | `preferred-sub-generator-kv` | 自动创建 / 查找的 KV 命名空间名称 |
 | `SUB_PREFERRED_PORTS` | 空 | 初筛测试的端口列表（Pages 端同名变量控制订阅端口顺序） |

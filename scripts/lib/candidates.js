@@ -453,7 +453,7 @@ async function readLocalSource(source) {
   const dir = resolveLocalPath(source.dir);
   let names;
   try {
-    names = (await readdir(dir)).filter((name) => /\.(txt|csv|gz)$/i.test(name)).sort();
+    names = (await readdir(dir)).filter((name) => /\.(txt|csv|gz)$/i.test(name)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   } catch (error) {
     throw new Error(`dir missing: ${source.dir} (${error.message})`);
   }
