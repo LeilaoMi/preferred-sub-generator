@@ -119,10 +119,11 @@ test("P-08 expired CT list cannot resurrect across publish -> import -> stored s
   assert.equal(res.status, 200);
   const published = await res.json();
   assert.deepEqual(published.CT, []);
-  assert.equal(published.CTAt, old);
+  assert.equal(published.CTAt, null, "已过期被剔除的名单时间戳按文档契约发 null");
   assert.equal(published.all.length, 1);
   assert.equal(published.CU.length, 1);
   assert.equal(published.CUAt, fresh);
+  assert.equal(published.CMAt, fresh, "名单新鲜但为空时仍保留真实时间戳");
 
   const pool = await fetchCommunityPool("https://publisher/cn-verified", {
     fetchImpl: async () => ({ ok: true, json: async () => published }),

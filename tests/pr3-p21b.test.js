@@ -114,8 +114,10 @@ test("P-21b pickTargets: tested/ok-before freshness is keyed by IP+port, not add
 
 test("P-08b update workflow: unknown best-ips.txt age fails closed (skip sync), never syncs blind", () => {
   const yml = fs.readFileSync(new URL("../.github/workflows/update.yml", import.meta.url), "utf8");
+  const sh = fs.readFileSync(new URL("../scripts/manual-source-age.sh", import.meta.url), "utf8");
   assert.match(yml, /fetch-depth: 0/);
-  assert.match(yml, /无法确定最后更新时间.*跳过同步，沿用现有 manual\.txt/);
-  assert.equal(yml.includes("本次仍同步"), false);
-  assert.ok((yml.match(/SKIP_SYNC=1/g) || []).length >= 2, "both stale and unknown-age branches skip sync");
+  assert.match(yml, /manual-source-age\.sh/, "workflow delegates age judgement to the extracted script");
+  assert.match(sh, /无法确定最后更新时间.*跳过同步，沿用现有 manual\.txt/);
+  assert.equal((yml + sh).includes("本次仍同步"), false);
+  assert.ok((sh.match(/SKIP_SYNC=1/g) || []).length >= 3, "future, stale and unknown-age branches all skip sync");
 });

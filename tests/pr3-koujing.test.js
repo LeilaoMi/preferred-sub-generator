@@ -387,8 +387,10 @@ test("P-31/P-08 workflow guards: deploy waits for CI success with pinned wrangle
   // P-08 第2轮: 按 best-ips.txt 自身最后变更算年龄（全量历史 + 路径限定 log），陈旧跳过同步
   assert.match(update, /fetch-depth:\s*0/);
   assert.match(update, /log -1 --format=%ct -- best-ips\.txt/);
-  assert.match(update, /::warning::cf-termux-pick best-ips\.txt/);
-  assert.match(update, /跳过同步，沿用现有 manual\.txt/);
+  const age = fs.readFileSync(new URL("../scripts/manual-source-age.sh", import.meta.url), "utf8");
+  assert.match(update, /manual-source-age\.sh/, "age judgement extracted to script (cue1946)");
+  assert.match(age, /::warning::cf-termux-pick best-ips\.txt/);
+  assert.match(age, /跳过同步，沿用现有 manual\.txt/);
 });
 
 test("P-20 legacy retained list without its own stamp is not renewed by the merged updatedAt", () => {

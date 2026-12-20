@@ -1,4 +1,5 @@
 import test from "node:test";
+import { spawnSync } from "node:child_process";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { handleSub } from "../src/api/sub.js";
@@ -20,16 +21,37 @@ const freshAt = () => new Date().toISOString();
 const fb = makeFb(freshAt());
 const feedbackEntries = (list) => [["IP_FEEDBACK", JSON.stringify(list)], ["CN_PROBE_FEEDBACK", JSON.stringify(list)]];
 
-test("⑨ all: update 工作流按秒算年龄、未来时间戳 fail-closed、超 14 天跳过同步", () => {
+test("⑨ all: update 工作流全量取文件时间并调用抽出的年龄判定脚本", () => {
   const yml = fs.readFileSync(new URL("../.github/workflows/update.yml", import.meta.url), "utf8");
+  const sh = fs.readFileSync(new URL("../scripts/manual-source-age.sh", import.meta.url), "utf8");
   assert.match(yml, /fetch-depth: 0/);
-  assert.match(yml, /AGE_SECONDS=\$\(\( \$\(date \+%s\) - FILE_TS \)\)/);
-  assert.match(yml, /1209600/);
-  assert.match(yml, /AGE_SECONDS.*-lt 0[\s\S]*?SKIP_SYNC=1/);
-  assert.match(yml, /AGE_SECONDS.*-gt 1209600[\s\S]*?SKIP_SYNC=1/);
-  assert.match(yml, /无法确定最后更新时间[\s\S]*?跳过同步，沿用现有 manual\.txt/);
-  assert.doesNotMatch(yml, /本次仍同步/);
-  assert.ok((yml.match(/SKIP_SYNC=1/g) || []).length >= 3);
+  assert.match(yml, /manual-source-age\.sh/);
+  assert.match(sh, /1209600/);
+  assert.match(sh, /-lt 0/);
+  assert.match(sh, /-gt/);
+  assert.match(sh, /无法确定最后更新时间[\s\S]*?跳过同步，沿用现有 manual\.txt/);
+  assert.doesNotMatch(yml + sh, /本次仍同步/);
+  assert.ok((sh.match(/SKIP_SYNC=1/g) || []).length >= 3);
+});
+
+test("⑨ cue1946: manual-source-age 行为边界（按秒阈值、未来与缺失 fail-closed）", () => {
+  const scriptPath = new URL("../scripts/manual-source-age.sh", import.meta.url).pathname;
+  const now = 2000000000;
+  const runAge = (fileTs) => {
+    const r = spawnSync("bash", [scriptPath], {
+      env: { ...process.env, FILE_TS: String(fileTs), NOW_EPOCH: String(now), MAX_AGE_SECONDS: "1209600" },
+      encoding: "utf8",
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  assert.equal(runAge(now - 1209599), "SKIP_SYNC=0", "未满 14 天同步");
+  assert.equal(runAge(now - 1209600), "SKIP_SYNC=0", "恰满 14 天按 > 阈值才跳过的现有口径仍同步");
+  assert.equal(runAge(now), "SKIP_SYNC=0", "刚更新同步");
+  assert.equal(runAge(now - 1209601), "SKIP_SYNC=1", "超 14 天一秒跳过");
+  assert.equal(runAge(now + 1), "SKIP_SYNC=1", "未来时间戳 fail-closed");
+  assert.equal(runAge(""), "SKIP_SYNC=1", "取不到时间 fail-closed");
+  assert.equal(runAge("not-a-timestamp"), "SKIP_SYNC=1", "非法时间 fail-closed");
 });
 
 test("⑩ all: parseCandidate 规范化带括号/mapped 地址，非法括号主机名丢弃", () => {
@@ -96,6 +118,33 @@ test("⑪ all: 落地白名单下手动置顶例外覆盖默认/sample/rank=off/
     assert.match(body, /1\.1\.1\.3/, `${path} 未实测置顶保留`);
     assert.doesNotMatch(body, /1\.1\.1\.4/, `${path} 已证落点在外的置顶剔除`);
     assert.doesNotMatch(body, /1\.1\.1\.5/, `${path} 未实测非置顶不保留`);
+  }
+});
+
+test("⑪ cue1946: 同一置顶 fixture 四模式逐一判死即剔除（未实测置顶保留作对照）", async () => {
+  const entries = [
+    ["BEST_IPS", JSON.stringify([
+      { address: "1.1.1.3", port: 443, colo: "LAX", source: "edge-manual" },
+      { address: "1.1.1.6", port: 443, colo: "LAX", source: "edge-manual" },
+      { address: "1.1.1.7", port: 443, colo: "HKG", source: "edge-manual" },
+    ])],
+    ...feedbackEntries([
+      fb("1.1.1.6", "LAX", { ok: false, rtt: null }),
+      fb("1.1.1.7", "HKG"),
+    ]),
+  ];
+  for (const path of [
+    "/sub?type=vless",
+    "/sub?type=vless&mode=sample&n=10",
+    "/sub?type=vless&rank=off",
+    "/sub?type=vless&mode=sample&rank=off&n=10",
+  ]) {
+    const res = await handleSub(authReq(path), subEnv(entries, { SUB_LANDING: "US" }));
+    assert.equal(res.status, 200, path);
+    const body = await res.text();
+    assert.match(body, /1\.1\.1\.3/, `${path} 未实测置顶保留（对照）`);
+    assert.doesNotMatch(body, /1\.1\.1\.6/, `${path} 已判死置顶剔除`);
+    assert.doesNotMatch(body, /1\.1\.1\.7/, `${path} 已证落点在外置顶剔除`);
   }
 });
 
