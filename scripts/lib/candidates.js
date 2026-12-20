@@ -125,6 +125,18 @@ function ipv4MappedEmbedded(value) {
   return match && isIPv4(match[1]) ? match[1] : null;
 }
 
+// 方括号内地址的规范化（带端口与不带端口共用）：mapped 写法取内嵌 IPv4，
+// 带点尾写法的通用 IPv6 转标准形式，严格 IPv6 原样；其余返回 null。
+function bracketInnerAddress(inner) {
+  const mapped = ipv4MappedEmbedded(inner);
+  if (mapped) return mapped;
+  if (inner.includes(".")) {
+    const dottedNum = dottedIpv6ToBigInt(inner);
+    return dottedNum === null ? null : bigIntToIpv6(dottedNum);
+  }
+  return isIPv6(inner) ? inner : null;
+}
+
 function compressIpv6(groups) {
   let bestStart = -1;
   let bestLen = 0;
@@ -193,15 +205,16 @@ export function parseCandidate(value) {
   if (bracketHostPort) {
     const port = Number(bracketHostPort[2]);
     if (port < 1 || port > 65535) return null;
-    const inner = bracketHostPort[1];
-    const mapped = ipv4MappedEmbedded(inner);
-    if (mapped) return { address: mapped, port };
-    if (inner.includes(".")) {
-      const dottedNum = dottedIpv6ToBigInt(inner);
-      return dottedNum === null ? null : { address: bigIntToIpv6(dottedNum), port };
-    }
-    if (!isIPv6(inner)) return null;
-    return { address: inner, port };
+    const address = bracketInnerAddress(bracketHostPort[1]);
+    return address ? { address, port } : null;
+  }
+
+  // P-17 all 单：不带端口的方括号写法（[::ffff:192.168.0.1]、[64:ff9b::10.0.0.1]）以前整条落空、
+  // 既不进池也不进 dropped 计数。规范化后走正常过滤：私网内嵌段计入 dropped.nonPublic。
+  const bracketOnly = line.match(/^\[([^\]]+)\]$/);
+  if (bracketOnly) {
+    const address = bracketInnerAddress(bracketOnly[1]);
+    return address ? { address, port: null } : null;
   }
 
   const hostPort = line.match(/^([^\s:/]+):(\d{1,5})$/);
@@ -320,13 +333,18 @@ export function parseCsv(text, source, minSpeed = DEFAULT_CSV_MIN_SPEED, options
 
   return rows.slice(1).flatMap((row) => {
     const columns = row.split(",").map((column) => column.trim());
-    const address = columns[addressIndex];
+    const rawAddress = columns[addressIndex];
     const port = Number(columns[portIndex]);
     const tls = columns[tlsIndex];
     const colo = columns[coloIndex];
     const speed = Number(columns[speedIndex]);
 
-    if (!address || !Number.isFinite(port) || port <= 0 || port > 65535) return [];
+    if (!rawAddress || !Number.isFinite(port) || port <= 0 || port > 65535) return [];
+    // P-17 all 单：CSV 地址列同样过统一规范化（方括号/mapped/点尾写法），端口以 CSV 端口列为准；
+    // 规范化不了的行丢弃，不让带括号的私网地址绕过 nonPublic 过滤进池。
+    const parsedAddress = parseCandidate(rawAddress);
+    if (!parsedAddress) return [];
+    const address = parsedAddress.address;
     if (Number.isFinite(speed) && speed < minSpeed) return [];
 
     return [{
@@ -351,7 +369,11 @@ function parseJson(value, source, maxCidrSamples = DEFAULT_CIDR_SAMPLES) {
         return cidr.length > 0 ? cidr : [parseCandidate(item)].filter(Boolean);
       }
       if (item?.address || item?.host || item?.ip) {
-        return [{ address: item.address || item.host || item.ip, port: item.port ? Number(item.port) : null }];
+        // P-17 all 单：结构化对象的地址字段同样过统一规范化（方括号/mapped/点尾写法），
+        // 显式 port 优先，没有时用地址串里解析出的端口；主机名原样放行（不做 DNS 后校验）。
+        const parsedAddress = parseCandidate(String(item.address || item.host || item.ip));
+        if (!parsedAddress) return [];
+        return [{ address: parsedAddress.address, port: item.port ? Number(item.port) : parsedAddress.port }];
       }
       return [];
     })

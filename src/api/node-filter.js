@@ -215,6 +215,11 @@ export function withPreferredPort(node, portOrder) {
 const DEFAULT_MIN_NODES = 10;
 const PINNED_SOURCES = new Set(["edge-manual", "pinned"]);
 
+// P-22 all 单：手动置顶节点（manual.txt 条目）的判定，默认排名与 mode=sample / rank=off 共用同一口径
+export function isPinnedNode(node) {
+  return PINNED_SOURCES.has(node?.source);
+}
+
 // 反代 IP（relay-* / cmliu 源）国内实测通过时排序加分：联通 5G 上官方 104 段常不通，
 // 美国反代出口跟着反代走（实测落洛杉矶），对 AI 站更稳。SUB_RELAY_BONUS_MS=0 关掉。
 const DEFAULT_RELAY_BONUS_MS = 60;

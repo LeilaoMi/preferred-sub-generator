@@ -14,7 +14,7 @@ import { applySnapshotFallback, CN_COMMUNITY_KEY, CN_VERIFIED_KEY, readSnapshot,
 import { applyHostRotation, readHostHealth, rotationEnabled } from "./host-health.js";
 import { getNodeConfig, getNodeConfigFromUrl, nodeConfigToTemplate, validateNodeConfig } from "../config/nodes.js";
 import { readBestIps, readBestIpsV6, readPendingCnIps } from "./kv.js";
-import { filterNodesByColo, isMeasuredOk, parseColoFilter, readMinNodes, readRttDropMs, sampleNodes, selectVerifiedNodes, withPreferredPort } from "./node-filter.js";
+import { filterNodesByColo, isMeasuredOk, isPinnedNode, parseColoFilter, readMinNodes, readRttDropMs, sampleNodes, selectVerifiedNodes, withPreferredPort } from "./node-filter.js";
 import { getPreferredPortOrder, NON_TLS_PORTS } from "../utils/ports.js";
 import { applyLandingToScores, isAllowedLanding, workerLanding } from "../utils/landing.js";
 
@@ -397,7 +397,12 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     // P-22: 落地白名单是输出约束，sample 同样只从「已证明落地」节点里抽；一个都没有就显式空结果（503），不拿未证明节点凑数
     if (landing) {
       const dropMs = readRttDropMs(env);
-      const proven = colosFiltered.filter((node) => isMeasuredOk(scoreForNode(scores, node), dropMs));
+      // P-22 all 单：保留手动置顶例外，与默认排名同口径——没测过或没被证明落点在外的置顶节点可抽样；
+      // 已被证明落点在外（成绩带 offLanding/unreachable）的置顶照样剔除，非置顶节点仍只收已证明的。
+      const proven = colosFiltered.filter((node) => {
+        const score = scoreForNode(scores, node);
+        return isMeasuredOk(score, dropMs) || (isPinnedNode(node) && score?.unreachable !== true);
+      });
       nodes = proven.length > 0 ? sampleNodes(proven, { limit, scores, env }) : [];
     } else {
       nodes = sampleNodes(colosFiltered, { limit, scores, env });
@@ -406,7 +411,11 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     // P-22 补单：白名单开启时 rank=off 同样只输出能证明落地的实测 ok 节点（无证明走下面显式 503）
     if (landing) {
       const dropMs = readRttDropMs(env);
-      nodes = colosFiltered.filter((node) => isMeasuredOk(scoreForNode(scores, node), dropMs)).slice(0, limit);
+      // P-22 all 单：置顶例外与 mode=sample 同口径（见上），rank=off 只关排序不豁免这条例外
+      nodes = colosFiltered.filter((node) => {
+        const score = scoreForNode(scores, node);
+        return isMeasuredOk(score, dropMs) || (isPinnedNode(node) && score?.unreachable !== true);
+      }).slice(0, limit);
     } else {
       nodes = colosFiltered.slice(0, limit);
     }
