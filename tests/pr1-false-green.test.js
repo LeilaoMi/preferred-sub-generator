@@ -513,3 +513,35 @@ test("Instinct终审 /status: STATUS 新鲜但 available=0（无 lastError）也
   assert.equal(body.available, 0);
   assert.equal(body.status, "error", "空池不是健康态，status.js 层不得放行 ok");
 });
+
+test("final7 P-01: 失败轮旧版本快照键不进写入清单（空产物旧池缺失/旧池回退两种）", async () => {
+  const oldKey = "BEST_IPS_20260602T000000Z";
+  const scenarios = [
+    { previousBestIps: null, manualText: "" },
+    { previousBestIps: [{ address: "9.9.9.9", port: 443, name: "旧节点" }], manualText: "1.1.1.1" },
+  ];
+  for (const scenario of scenarios) {
+    const payload = await buildUpdatePayload({
+      nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
+      manualText: scenario.manualText,
+      remoteSources: [],
+      previousBestIps: scenario.previousBestIps,
+      previousStatus: {
+        consecutiveFallbacks: 1,
+        lastSuccessfulRefreshAt: "2026-06-02T00:00:00.000Z",
+        updatedAt: "2026-06-02T00:00:00.000Z",
+        available: 1,
+      },
+      previousVersionIndex: [oldKey],
+      previousTrend: [],
+      checkOne: async () => null,
+      downloadSpeedImpl: async () => null,
+      now: new Date("2026-06-03T00:00:00.000Z"),
+    });
+    assert.equal(payload.LAST_RUN_OK, "false", "失败轮不算成功");
+    assert.equal(Object.hasOwn(payload, oldKey), false, "LAST_RUN_OK=false 时旧快照键不得出现在写入清单");
+    assert.equal(payload.BEST_IPS_LATEST_VERSION, oldKey, "latest 仍指向未被覆写的旧快照");
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_VERSION_INDEX), [oldKey]);
+    assert.deepEqual(JSON.parse(payload.BEST_IPS), scenario.previousBestIps ?? [], "当前池本体仍按原回退语义写入 BEST_IPS");
+  }
+});

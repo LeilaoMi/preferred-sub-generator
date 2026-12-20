@@ -55,7 +55,7 @@ test("P-01 calendar: Feb 31 与非闰年 Feb 29 不得当有效键，闰年 Feb 
   const fallback = await basePayload([...invalid, leap]);
   assert.equal(fallback.BEST_IPS_LATEST_VERSION, leap, "无效日历日期不得顶替闰年 Feb 29 有效键");
   assert.deepEqual(JSON.parse(fallback.BEST_IPS_VERSION_INDEX), [leap]);
-  assert.ok(fallback[leap], "闰年有效键仍可写出版本快照");
+  assert.equal(fallback[leap], undefined, "回退轮闰年有效键只作 latest/索引指针，不覆写旧快照（final7 P-01）");
   for (const key of invalid) assert.equal(fallback[key], undefined, `不得写出无效版本键 ${key}`);
 
   const invalidOnly = await basePayload(invalid);
@@ -67,6 +67,7 @@ test("P-01 calendar: Feb 31 与非闰年 Feb 29 不得当有效键，闰年 Feb 
   const index = JSON.parse(normal.BEST_IPS_VERSION_INDEX);
   assert.equal(index[0], "BEST_IPS_20260603T000000Z");
   assert.ok(index.includes(leap), "正常路径保留闰年 Feb 29");
+  assert.ok(normal.BEST_IPS_20260603T000000Z, "正常轮仍写出今日新版本快照");
   for (const key of invalid) assert.ok(!index.includes(key), `正常路径剔除 ${key}`);
 });
 

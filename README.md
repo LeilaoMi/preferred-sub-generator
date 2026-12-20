@@ -395,7 +395,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 <details>
 <summary><b>`/status` 里 <code>fallbackActive: true</code> 是什么意思？</b></summary>
 
-本次 Update 过审节点（美国初筛拿到 Cloudflare trace 的，未过审手动条目不计入）少于 20 个，为防止候选池被清空，保留了上一次的结果。保留旧池不算成功：`LAST_RUN_OK=false`、`updatedAt` 停在上次成功时间、不新建版本快照。旧 `STATUS` 没有可解析的成功时间戳时 `updatedAt` 留空（`/health` 报不健康、`/status` 报 `missing`），不拿本轮时间冒充；旧版本索引不存在或损坏时也不造新的时间戳版本键。偶发无需处理；连续出现会在 `/status` 留痕，连续 3 次触发告警。
+本次 Update 过审节点（美国初筛拿到 Cloudflare trace 的，未过审手动条目不计入）少于 20 个，为防止候选池被清空，保留了上一次的结果。保留旧池不算成功：`LAST_RUN_OK=false`、`updatedAt` 停在上次成功时间、不新建版本快照、也不覆写旧版本快照键（失败轮旧快照不进写入清单，latest 仍指向 KV 里原样保留的旧快照）。旧 `STATUS` 没有可解析的成功时间戳时 `updatedAt` 留空（`/health` 报不健康、`/status` 报 `missing`），不拿本轮时间冒充；旧版本索引不存在或损坏时也不造新的时间戳版本键。偶发无需处理；连续出现会在 `/status` 留痕，连续 3 次触发告警。
 
 </details>
 

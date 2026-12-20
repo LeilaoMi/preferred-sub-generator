@@ -393,8 +393,10 @@ export async function buildUpdatePayload({
   const emptyProduct = nextBestIps.length === 0;
   const keepPreviousMeta = protectedByPrevious || emptyProduct;
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
-  // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键，
-  // 没有有效旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
+  // 回退时不新建版本键、也不覆写旧版本快照键：降级副本不冲刷历史版本（P-01）；
+  // 有旧索引就沿用其最新键作 latest 指针（指向 KV 里原样保留的旧快照），失败轮的返回对象
+  // 里不出现该旧键，避免用本轮池把历史快照覆写（空产物旧池缺失时更会写成 []）；没有有效
+  // 旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
   const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter(isValidVersionKey) : [];
   const versionKey = keepPreviousMeta
     ? (previousVersions[0] || null)
@@ -434,7 +436,7 @@ export async function buildUpdatePayload({
     BEST_IPS: JSON.stringify(bestIps, null, 2),
     BEST_IPS_V6: JSON.stringify(v6Pool, null, 2),
     CN_PENDING_IPS: JSON.stringify(pendingCn),
-    ...(versionKey ? { [versionKey]: JSON.stringify(bestIps, null, 2) } : {}),
+    ...(versionKey && !keepPreviousMeta ? { [versionKey]: JSON.stringify(bestIps, null, 2) } : {}),
     BEST_IPS_LAST: JSON.stringify(bestIps, null, 2),
     BEST_IPS_LATEST_VERSION: versionKey || "",
     BEST_IPS_VERSION_INDEX: JSON.stringify(versionIndex.versions, null, 2),
