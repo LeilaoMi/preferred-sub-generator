@@ -81,6 +81,14 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               } else if (sql.includes("SELECT ? WHERE")) {
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
                 if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
+              } else if (sql.includes("SELECT 0 WHERE")) {
+                // Cue 2054 条件已发行标记：args=[claimAt, windowStart, maxFailures]；
+                // 本次 claim 行必须仍在且窗口内正失败行 <max 才落 at=0 行，否则拒。
+                const claimPresent = rows.some((r) => r.at === args[0]);
+                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
+                if (!claimPresent || failures >= args[2]) return { success: true, meta: { changes: 0 } };
+                rows.push({ at: 0 });
+                return { success: true, meta: { changes: 1 } };
               }
               if (sql.includes("VALUES (0)")) {
                 // Cue 2044 备用已发行标记行（不经 bind 参数）。
@@ -113,6 +121,14 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               return { success: true, meta: { changes: deleted } };
             }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
+              if (sql === "DELETE FROM setup_failures WHERE at = 0") {
+                // Cue 2054 撤销本次已发行标记行（只删 at=0 行，claim 负行由释放路径单独删）。
+                let deleted = 0;
+                for (let i = rows.length - 1; i >= 0; i -= 1) {
+                  if (rows[i].at === 0) { rows.splice(i, 1); deleted += 1; }
+                }
+                return { success: true, meta: { changes: deleted } };
+              }
               if (sql.includes("WHERE at = ?")) {
                 let deleted = 0;
                 for (let i = rows.length - 1; i >= 0; i -= 1) {

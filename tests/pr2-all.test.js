@@ -390,7 +390,7 @@ test("P-12 r4: correct code holding a stale pre-lock snapshot is refused at the 
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5);
 });
 
-test("P-12 r4b: 5th wrong code landing between correct-code claim and clear blocks token issuance (conditional clear)", async () => {
+test("P-12 r4b: 5th wrong code landing between correct-code claim and the issuance marker blocks token issuance (conditional marker insert, Cue 2054 linearization)", async () => {
   resetRateLimit();
   const isoA = await import("../src/api/admin-setup.js?all=d1-clear-a");
   const isoB = await import("../src/api/admin-setup.js?all=d1-clear-b");
@@ -401,15 +401,15 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
     assert.equal((await isoA.handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
   }
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 4);
-  // 拦下正确码请求的那次条件清表 DELETE：占位已落、清表未执行时放第 5 条错误落行，再放行清表。
-  let releaseClear;
-  let clearHeld = false;
+  // 拦下正确码请求的那次条件标记 INSERT：占位已落、标记未执行时放第 5 条错误落行，再放行标记插入。
+  let releaseMarker;
+  let markerHeld = false;
   let consumed = false;
-  const hold = new Promise((resolve) => { releaseClear = resolve; });
+  const hold = new Promise((resolve) => { releaseMarker = resolve; });
   const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = origPrepare(sql);
-    if (!sql.startsWith("DELETE FROM setup_failures WHERE ((")) return stmt;
+    if (!sql.includes("SELECT 0 WHERE")) return stmt;
     return {
       run: stmt.run,
       bind: (...args) => {
@@ -418,7 +418,7 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
           run: async () => {
             if (!consumed) {
               consumed = true;
-              clearHeld = true;
+              markerHeld = true;
               await hold;
             }
             return bound.run();
@@ -429,19 +429,21 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
     };
   };
   const correctPromise = isoB.handleAdminSetupPost(setupPost(CODE), env);
-  for (let i = 0; i < 200 && !clearHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
+  for (let i = 0; i < 200 && !markerHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
   try {
-    assert.ok(clearHeld, "the correct-code request should be holding at the conditional clear");
-    // token 写在清表之后（Cue 2008 顺序）：清表被拦下时 token 还没写，另一 isolate 的
-    // 第 5 次错误直接落进共享 D1 模拟那一笔。
+    assert.ok(markerHeld, "the correct-code request should be holding at the conditional marker insert");
+    // token 写在标记之后（Cue 2054 顺序）：标记被拦下时 token 还没写，另一 isolate 的
+    // 第 5 次错误直接落进共享 D1 模拟那一笔，标记插入须当场拒。
     fake._rows.push({ at: Date.now() });
   } finally {
-    releaseClear();
+    releaseMarker();
   }
   const correctRes = await correctPromise;
-  assert.equal(correctRes.status, 429, "conditional clear must refuse to wipe a just-locked window");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is written when the clear refuses (the put is after the clear)");
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused clear");
+  assert.equal(correctRes.status, 429, "conditional marker insert must refuse once the lock landed before it");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is written when the marker refuses (the put is after the marker)");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused marker");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no issued marker leaked when the gate refuses");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released on the refused path");
 });
 
 test("P-12 cue1946: without a SPEED_DB binding setup fails closed (503) for wrong and correct codes, no KV counting fallback", async () => {
@@ -467,14 +469,14 @@ test("P-12 cue2008: token KV put failure restores failure rows from the pre-clea
     if (key === KV_ADMIN_TOKEN_KEY && failPut) throw new Error("kv put boom");
     return origPut(key, value);
   };
-  // Cue 2008 故障注入：回滚删除若被调用会抛错——新顺序下写 token 失败走恢复行分支，根本不调 delete。
+  // Cue 2008/2054 故障注入：回滚删除若被调用会抛错——现顺序下根本不存在写后回滚删除路径。
   let deleteAttempts = 0;
   kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(res.status, 503);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   assert.equal(deleteAttempts, 0, "no rollback delete is needed on the token-put failure path");
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows are restored from the pre-clear snapshot after a token-put failure");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows were never cleared before the put, so they survive a token-put failure intact (no snapshot restore)");
   failPut = false;
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
@@ -484,7 +486,7 @@ test("P-12 cue2008: token KV put failure restores failure rows from the pre-clea
   assert.equal(deleteAttempts, 0, "the success path never deletes the token either");
 });
 
-test("P-12 cue2008: 5th wrong code landing during the token put loses at the clear linearization point (200)", async () => {
+test("P-12 cue2008/2054: 5th wrong code landing during the token put loses at the marker linearization point (200 stands)", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -502,12 +504,13 @@ test("P-12 cue2008: 5th wrong code landing during the token put loses at the cle
     return origPut(key, value);
   };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(res.status, 200, "the clear linearized issuance before the put; a lock forming after it cannot retroactively refuse");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token stands: issuance was decided at the clear, before the put");
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the late wrong code is the first failure row of the new window");
+  assert.equal(res.status, 200, "the marker insert linearized issuance before the put; a lock forming after it cannot retroactively refuse");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token stands: issuance was decided at the marker insert, before the put");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the issued marker stands");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "post-issuance cleanup refuses at 5 rows (harmless: the marker already blocks re-issuance; rows expire via prune)");
 });
 
-test("P-12 cue2008: conditional-clear D1 failure never writes the token (503) and keeps failure rows, even if KV delete would throw", async () => {
+test("P-12 cue2054: post-issuance clear failure does not un-issue the token (200 stands, KV delete never attempted)", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -528,13 +531,17 @@ test("P-12 cue2008: conditional-clear D1 failure never writes the token (503) an
   let deleteAttempts = 0;
   kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(res.status, 503);
-  assert.equal(deleteAttempts, 0, "no rollback delete is attempted: the token was never written");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token exists when the clear cannot be confirmed");
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the pre-existing failure row is not lost");
+  // Cue 2054 起清表降级为发行成功后的清理（门控在条件标记插入）：清理抛错不再回滚已成立的
+  // 发行——标记与 token 已落，只是失败行留待 prune。
+  assert.equal(res.status, 200, "issuance stands when only the post-issuance cleanup fails");
+  assert.equal(deleteAttempts, 0, "no rollback delete is attempted on any path");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token was written after the marker confirmed");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the issued marker stands");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the pre-existing failure row survives for prune (cleanup deferred)");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim row deleted after the put");
 });
 
-test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-read throws", async () => {
+test("P-12 cue2054: refused marker gate stays 429 with no token even when the lock re-read throws", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -543,7 +550,7 @@ test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-
     assert.equal((await handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
   }
   let throwReads = false;
-  let clearSeen = false;
+  let markerSeen = false;
   const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = origPrepare(sql);
@@ -562,17 +569,17 @@ test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-
         },
       };
     }
-    if (sql.startsWith("DELETE FROM setup_failures WHERE ((")) {
+    if (sql.includes("SELECT 0 WHERE")) {
       return {
         run: stmt.run,
         bind: (...args) => {
           const bound = stmt.bind(...args);
           return {
             run: async () => {
-              // 第 5 条错误在 claim 与清表执行之间落库（另一 isolate 的并发错码），清表须拒
+              // 第 5 条错误在 claim 与标记插入执行之间落库（另一 isolate 的并发错码），标记须拒
               fake._rows.push({ at: Date.now() });
               const result = await bound.run();
-              clearSeen = true;
+              markerSeen = true;
               throwReads = true;
               return result;
             },
@@ -584,10 +591,12 @@ test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-
     return stmt;
   };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(clearSeen, true, "the conditional clear ran and refused");
+  assert.equal(markerSeen, true, "the conditional marker insert ran and refused");
   assert.equal(res.status, 429, "a throwing lock re-read must not turn the refusal into a 503 or a token");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written: the put is after the clear");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written: the put is after the marker");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker leaked on the refused path");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released on the refused path");
 });
 
 test("P-12 cue2030: two concurrent correct-code requests issue at most one token (claim linearization, Cue repro)", async () => {
@@ -604,7 +613,7 @@ test("P-12 cue2030: two concurrent correct-code requests issue at most one token
     headers: { "Content-Type": "application/json", "cf-connecting-ip": uniqueIp() },
     body: JSON.stringify({ token, setupCode: CODE }),
   });
-  // Cue 复现条件：第一个正确请求清表完成、卡在 SUB_KV.put 时，第二个正确请求进来。
+  // Cue 复现条件：第一个正确请求标记已落、卡在 SUB_KV.put 时，第二个正确请求进来。
   const origPut = kv.put.bind(kv);
   let releasePut;
   let putHeld = false;
@@ -640,29 +649,43 @@ test("P-12 cue2030: two concurrent correct-code requests issue at most one token
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0);
 });
 
-// Cue 2044：让标记写入抛错（UPDATE 必挂；insert:true 时备用 VALUES(0) 插入也挂）。
-function breakMarkerWrites(fake, { insert = false } = {}) {
+// Cue 2054：让条件标记 INSERT 抛错（抛错那几次不落行）。failAttempts 次后放行以验证重试落库。
+function breakMarkerInserts(fake, { failAttempts = Infinity } = {}) {
   const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  let attempts = 0;
   fake.SPEED_DB.prepare = (sql) => {
-    const markerWrite = sql.startsWith("UPDATE setup_failures") || (insert && sql.includes("VALUES (0)"));
-    if (!markerWrite) return orig(sql);
-    const boom = async () => { throw new Error("marker write boom"); };
-    return { bind: () => ({ run: boom, all: boom }), run: boom, all: boom };
+    const stmt = orig(sql);
+    if (!sql.includes("SELECT 0 WHERE")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            attempts += 1;
+            if (attempts <= failAttempts) throw new Error("marker insert boom");
+            return bound.run();
+          },
+          all: bound.all,
+        };
+      },
+      all: stmt.all,
+    };
   };
   return () => { fake.SPEED_DB.prepare = orig; };
 }
 
-test("P-12 cue2044: marker UPDATE failure falls back to a persisted at=0 marker; after claim expiry + KV stale miss a second correct code still cannot re-issue (Cue repro)", async () => {
+test("P-12 cue2044/2054: marker INSERT failures retry to a persisted at=0 marker; after claim expiry + KV stale miss a second correct code still cannot re-issue", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
   const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  breakMarkerWrites(fake);
+  breakMarkerInserts(fake, { failAttempts: 2 });
   const first = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(first.status, 200, "fallback marker insert persists, so issuance succeeds exactly once");
+  assert.equal(first.status, 200, "retried marker insert persists, so issuance succeeds exactly once");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the fallback at=0 marker row is persisted");
-  // Cue 复现后半：claim 到期（负行改成早已过期的时刻）+ KV 陈旧读 miss → 第二个正确请求不得再发。
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the conditional at=0 marker row is persisted");
+  // 请求收尾：claim 负行已删（若有残留一并推到过期），再模拟 KV 陈旧读 miss → 不得再发。
   for (const row of fake._rows) if (row.at < 0) row.at = -1;
   kv._data.delete(KV_ADMIN_TOKEN_KEY);
   const second = await handleAdminSetupPost(setupPost(CODE), env);
@@ -671,17 +694,17 @@ test("P-12 cue2044: marker UPDATE failure falls back to a persisted at=0 marker;
   assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
 });
 
-test("P-12 cue2044: marker persistence ultimately failing rolls back KV, returns 503 never 200, and the same code can retry", async () => {
+test("P-12 cue2044/2054: marker persistence ultimately failing never writes the KV token, returns 503 never 200, and the same code can retry", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
   const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  const restorePrepare = breakMarkerWrites(fake, { insert: true });
+  const restorePrepare = breakMarkerInserts(fake);
   const first = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(first.status, 503, "marker not persisted means never 200");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the written token was rolled back");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the token was never written: the put is after the marker");
   assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker leaked into D1");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after successful rollback");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after the failed marker attempt");
   restorePrepare();
   const second = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(second.status, 200, "the same setup code can retry once D1 writes work");
@@ -689,20 +712,163 @@ test("P-12 cue2044: marker persistence ultimately failing rolls back KV, returns
   assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
 });
 
-test("P-12 cue2044: marker ultimate failure + KV rollback delete failure still never returns 200; the kept claim blocks an immediate second correct request", async () => {
+test("P-12 cue2054 blocker1: marker ultimate failure + KV delete failure leaves no token to overwrite; after TTL expiry + stale miss + recovery the first-ever issuance succeeds", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
   const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  breakMarkerWrites(fake, { insert: true });
-  kv.delete = async () => { throw new Error("kv delete boom"); };
+  const restorePrepare = breakMarkerInserts(fake);
+  // Cue 复现条件：KV.delete 也抛错。现顺序下不存在写后回滚删除，注入不应有任何效果。
+  let tokenPutAttempts = 0;
+  let deleteAttempts = 0;
+  const origPut = kv.put.bind(kv);
+  kv.put = async (key, value) => {
+    if (key === KV_ADMIN_TOKEN_KEY) tokenPutAttempts += 1;
+    return origPut(key, value);
+  };
+  kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
   const first = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(first.status, 503, "double fault still never returns 200 (token was never disclosed)");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 1, "claim is kept (not released) when rollback delete fails");
+  assert.equal(first.status, 503, "double fault still never returns 200");
+  assert.equal(tokenPutAttempts, 0, "the KV token was never attempted: the marker gate is before the put");
+  assert.equal(deleteAttempts, 0, "no rollback delete path exists to fail");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token A exists in KV to be overwritten later");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker persisted");
+  // Cue 复现后半：TTL 到期（残留负行推过期）+ KV stale miss（键本就不存在）+ D1 恢复写入。
+  for (const row of fake._rows) if (row.at < 0) row.at = -1;
+  kv._data.delete(KV_ADMIN_TOKEN_KEY);
+  restorePrepare();
   const second = await handleAdminSetupPost(setupPost(CODE), env);
-  // 同一假 KV 里未回滚掉的 token 还在，setupLocked 先挡（403）；换到陈旧读 miss 的 PoP
-  // 则由保留的在途 claim 在门控处挡（409）。两条路都挡住，不会再发行。
-  assert.equal(second.status, 403, "an immediate second correct request is still blocked (setupLocked sees the kept token)");
+  assert.equal(second.status, 200, "the first-ever issuance succeeds after recovery instead of overwriting an undisclosed token");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"), "KV holds the second (first disclosed) token");
+  assert.equal(tokenPutAttempts, 1, "exactly one KV put ever happened, for the successful issuance");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+});
+
+test("P-12 cue2054 blocker2: marker INSERT commits (changes=1) while at<=0 rereads keep throwing — issuance still succeeds, no permanent brick", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-1"), env)).status, 403);
+  // 拦下 at<=0 诊断回读：持续抛错。条件插入 changes=1 即确定提交，不再回读，故不应误判未落。
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.includes("at <= 0")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return { run: bound.run, all: async () => { throw new Error("d1 reread boom"); } };
+      },
+      all: async () => { throw new Error("d1 reread boom"); },
+    };
+  };
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 200, "changes=1 confirms the marker without rereading; throwing rereads cannot turn success into a brick");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "marker persisted");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "failure rows cleared after issuance");
+  fake.SPEED_DB.prepare = origPrepare;
+  const third = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(third.status, 403, "already issued: setupLocked sees the KV token");
+});
+
+test("P-12 cue2054 blocker2b: marker INSERT applies then throws and rereads keep throwing — unknown state reverts the marker and the same code retries cleanly", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-1"), env)).status, 403);
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (sql.includes("at <= 0")) {
+      return {
+        run: stmt.run,
+        bind: (...args) => {
+          const bound = stmt.bind(...args);
+          return { run: bound.run, all: async () => { throw new Error("d1 reread boom"); } };
+        },
+        all: async () => { throw new Error("d1 reread boom"); },
+      };
+    }
+    if (!sql.includes("SELECT 0 WHERE")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            await bound.run();
+            throw new Error("marker insert applied then threw");
+          },
+          all: bound.all,
+        };
+      },
+      all: stmt.all,
+    };
+  };
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 503, "unknown marker state fails closed");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "KV token was never written (put is after the marker)");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "the possibly-applied marker was reverted, not left as a permanent lock");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "failure rows untouched (never cleared before the put)");
+  fake.SPEED_DB.prepare = origPrepare;
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "the same correct code recovers once reads/writes are healthy");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
+});
+
+test("P-12 cue2054 blocker3: KV put failure with restore-style INSERTs blocked loses no failure count — the next wrong code locks (429)", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await handleAdminSetupPost(setupPost("wrong-" + i), env)).status, 403);
+  }
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 4);
+  // Cue 复现条件：KV.put 失败 + 恢复式 INSERT 再失败。现顺序失败行在 put 成功前从不删，
+  // 根本没有快照恢复这一步；注入只用来证明它不再被需要。
+  const origPut = kv.put.bind(kv);
+  kv.put = async (key, value) => {
+    if (key === KV_ADMIN_TOKEN_KEY) throw new Error("kv put boom");
+    return origPut(key, value);
+  };
+  let restoreInsertAttempts = 0;
+  let deleteAttempts = 0;
+  kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.includes("VALUES (?)")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => { restoreInsertAttempts += 1; throw new Error("restore insert boom"); },
+          all: bound.all,
+        };
+      },
+      all: stmt.all,
+    };
+  };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(res.status, 503, "put failure still fails closed");
+  assert.equal(restoreInsertAttempts, 0, "no snapshot-restore insert exists on this path to fail");
+  assert.equal(deleteAttempts, 0, "no rollback delete exists on this path");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 4, "the 4 failure rows survive intact (never cleared before the put)");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "marker reverted after the put failure");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after the put failure");
+  fake.SPEED_DB.prepare = origPrepare;
+  kv.put = origPut;
+  const fifth = await handleAdminSetupPost(setupPost("wrong-final"), env);
+  assert.equal(fifth.status, 429, "the 5th wrong code locks: the failure count was preserved");
 });
 
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {
