@@ -213,8 +213,8 @@ test("ip feedback POST stores measurements in KV and GET returns scores", async 
 
   assert.equal(get.status, 200);
   assert.equal(parsed.storage, "kv");
-  assert.equal(parsed.scores["1.1.1.1"].rtt, 32.4);
-  assert.equal(parsed.scores["1.1.1.1"].colo, "HKG");
+  assert.equal(parsed.scores["1.1.1.1|443"].rtt, 32.4);
+  assert.equal(parsed.scores["1.1.1.1|443"].colo, "HKG");
   assert.equal(parsed.count, 3);
 });
 

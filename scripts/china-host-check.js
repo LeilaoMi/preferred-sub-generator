@@ -99,9 +99,12 @@ export function pickComboTargets(snapshot, topN) {
       const item = Array.isArray(list) ? list[i] : null;
       if (!item) continue;
       progressed = true;
-      if (seen.has(item.address) || out.length >= topN) continue;
-      seen.add(item.address);
-      out.push({ address: item.address, port: Number(item.port) || 443 });
+      // P-21: 按 IP+端口去重，同 IP 不同端口各测各的，不互相顶替
+      const port = Number(item.port) || 443;
+      const key = `${item.address}|${port}`;
+      if (seen.has(key) || out.length >= topN) continue;
+      seen.add(key);
+      out.push({ address: item.address, port });
     }
     if (!progressed) break;
   }

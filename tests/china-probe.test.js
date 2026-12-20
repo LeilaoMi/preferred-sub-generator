@@ -48,8 +48,9 @@ test("loadIpScores 合并国内三网自动实测", async () => {
   ])]]);
   const env = { SUB_KV: { async get(k) { return kv.get(k) || null; } } };
   const { scores } = await loadIpScores(env, { days: 3 });
-  assert.equal(scores.get("5.5.5.5").rtt, 60);
-  assert.equal(scores.get("6.6.6.6").unreachable, true);
+  // P-21: 带端口的成绩按 IP+端口分桶
+  assert.equal(scores.get("5.5.5.5|443").rtt, 60);
+  assert.equal(scores.get("6.6.6.6|443").unreachable, true);
 });
 
 test("Globalping：按 ASN 识别运营商，额度不足时收缩预算", async () => {

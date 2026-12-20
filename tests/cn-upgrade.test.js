@@ -81,8 +81,8 @@ test("快照兜底：补进评分表和节点池，不覆盖已有实测", () =>
     { address: "3.3.3.3", rtt: 120, port: 8443, rank: 120 },
   ]);
   assert.equal(out.get("2.2.2.2").rtt, 80);
-  assert.equal(out.get("3.3.3.3").stale, true);
-  assert.equal(out.get("3.3.3.3").rank, 170);
+  assert.equal(out.get("3.3.3.3|8443").stale, true);
+  assert.equal(out.get("3.3.3.3|8443").rank, 170);
   assert.deepEqual(nodes.map((n) => n.address), ["2.2.2.2", "3.3.3.3"]);
   assert.equal(nodes[1].port, 8443);
 });
@@ -226,7 +226,8 @@ test("告警推送：Telegram / Bark / Webhook 配了哪个推哪个", async () 
 });
 
 test("/cn-verified 默认关闭；打开后只输出 IP 数据", async () => {
-  const data = new Map([["CN_VERIFIED", JSON.stringify({ updatedAt: "t", all: [{ address: "1.2.3.4", port: 443, rtt: 99, colo: "HKG", successRate: 1, rank: 100, secret: "x" }], CT: [], CU: [], CM: [] })]]);
+  const freshAt = new Date().toISOString();
+  const data = new Map([["CN_VERIFIED", JSON.stringify({ updatedAt: freshAt, allAt: freshAt, CTAt: freshAt, CUAt: freshAt, CMAt: freshAt, all: [{ address: "1.2.3.4", port: 443, rtt: 99, colo: "HKG", successRate: 1, rank: 100, secret: "x" }], CT: [], CU: [], CM: [] })]]);
   const env = { SUB_KV: { async get(k) { return data.get(k) || null; } } };
   assert.equal((await handleCnVerified(new Request("https://x/cn-verified"), env)).status, 404);
   data.set("CN_PROBE_STATE", JSON.stringify({ publicVerified: true }));
@@ -234,6 +235,8 @@ test("/cn-verified 默认关闭；打开后只输出 IP 数据", async () => {
   assert.equal(res.status, 200);
   const body = await res.json();
   assert.deepEqual(body.all[0], { address: "1.2.3.4", port: 443, rtt: 99, colo: "HKG", successRate: 1 });
+  assert.equal(body.allAt, freshAt);
+  assert.equal(body.CTAt, freshAt);
 });
 
 test("拉取社区实测池：过滤非法条目，失败返回 null", async () => {

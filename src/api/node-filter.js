@@ -1,3 +1,5 @@
+import { scoreForNode } from "./ip-feedback.js";
+
 const MAX_COLO_FILTER = 10;
 
 export function parseColoFilter(value, request) {
@@ -126,13 +128,13 @@ export function orderNodesByMeasurement(nodes, scores, options = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const rttDropMs = resolveRttDropMs(options);
 
-  const alive = list.filter((node) => scores?.get(node?.address)?.unreachable !== true);
+  const alive = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
   const base = alive.length > 0 ? alive : list;
 
   const measured = [];
   const rest = [];
   base.forEach((node) => {
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     if (isMeasuredOk(score, rttDropMs)) {
       measured.push({ node, score, rtt: Number(score.rtt) });
     } else {
@@ -165,7 +167,7 @@ export function sampleNodes(nodes, { limit, scores, random = Math.random, rttDro
   // 与排序模式相同口径：本地实测判死的剔除；若全部判死则保留全量，避免订阅被清空
   let base = list;
   if (scores && scores.size > 0) {
-    const filtered = list.filter((node) => scores.get(node?.address)?.unreachable !== true);
+    const filtered = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
     if (filtered.length > 0) base = filtered;
   }
 
@@ -175,7 +177,7 @@ export function sampleNodes(nodes, { limit, scores, random = Math.random, rttDro
 
   // Efraimidis–Spirakis 加权不放回抽样：key = random^(1/weight)，权重越高越容易排前面
   const keyed = base.map((node) => {
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     const weight = sampleWeight(score, dropMs);
     const draw = Number(random());
     const safe = Number.isFinite(draw) ? Math.min(Math.max(draw, Number.EPSILON), 1 - Number.EPSILON) : 0.5;
@@ -239,14 +241,14 @@ export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, 
   const floor = minNodes ?? readMinNodes(env);
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : list.length;
 
-  const isDead = (node) => scores?.get(node?.address)?.unreachable === true;
+  const isDead = (node) => scoreForNode(scores, node)?.unreachable === true;
   const relayBonus = readRelayBonusMs(env);
   const measured = [];
   const pinned = [];
   const rest = [];
   for (const node of list) {
     if (isDead(node)) continue;
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     if (isMeasuredOk(score, dropMs)) measured.push({ node, rtt: Number(score.rtt), score, bonus: isRelayNode(node) ? relayBonus : 0 });
     else if (PINNED_SOURCES.has(node?.source)) pinned.push(node);
     else rest.push(node);

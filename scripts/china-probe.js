@@ -177,9 +177,12 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   const isGood = (address) => (stats.get(subnetKey(address))?.ok || 0) > 0;
   const seen = new Set();
   const out = [];
+  // P-21: 目标按 IP+端口去重——同 IP 不同端口是两个要分别测的目标，不能只测其一就把成绩借给另一个
+  const targetKey = (node) => `${node.address}|${Number(node.port) || 443}`;
   const push = (node) => {
-    if (out.length >= budget || seen.has(node.address)) return false;
-    seen.add(node.address);
+    const key = targetKey(node);
+    if (out.length >= budget || seen.has(key)) return false;
+    seen.add(key);
     // 反代 IP（待验证池）要多验一层：TCP 通不等于能到 CF，见 createMeasurement
     out.push({ address: node.address, port: Number(node.port) || 443, ...(node.pendingCn ? { relay: true } : {}), ...(mode === "http" && !node.pendingCn ? { https: true } : {}) });
     return true;
@@ -211,7 +214,7 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   for (let i = 0; i < rotated.length; i++) {
     if (out.length >= budget) break;
     const node = rotated[i];
-    if (isDead(node.address) && !seen.has(node.address)) {
+    if (isDead(node.address) && !seen.has(targetKey(node))) {
       if (deadLeft <= 0) continue;
       if (push(node)) { deadLeft -= 1; lastPicked = i; }
       continue;
@@ -246,7 +249,16 @@ export async function fetchCommunityPool(url, { fetchImpl = fetch, timeoutMs = 1
       .filter((item) => /^[0-9.]+$/.test(String(item?.address || "")) && Number.isFinite(Number(item?.rtt)))
       .slice(0, 50)
       .map((item) => ({ address: item.address, port: Number(item.port) || 443, rtt: Number(item.rtt), colo: String(item.colo || "").slice(0, 4), successRate: item.successRate ?? null }));
-    return { updatedAt: data.updatedAt || null, source: url, all: clean(data.all), CT: clean(data.CT), CU: clean(data.CU), CM: clean(data.CM) };
+    // P-08: 每份名单的时间戳端到端保留——存进 CN_COMMUNITY 后 snapshotList 才能按名单年龄过期，
+    // 发布方只给 updatedAt 时名单没有可信生成时间，按过期处理（null），不拿整体时间续期
+    const stamp = (value) => (Number.isFinite(Date.parse(value || "")) ? value : null);
+    return {
+      updatedAt: data.updatedAt || null, source: url,
+      all: clean(data.all), allAt: stamp(data.allAt),
+      CT: clean(data.CT), CTAt: stamp(data.CTAt),
+      CU: clean(data.CU), CUAt: stamp(data.CUAt),
+      CM: clean(data.CM), CMAt: stamp(data.CMAt),
+    };
   } catch {
     return null;
   }

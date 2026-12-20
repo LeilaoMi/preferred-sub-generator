@@ -2,7 +2,7 @@
 // 按稳定排序分存一份。作用：
 // 1. 兜底：Globalping 挂了或实测过期，订阅仍输出最后一次正常的国内名单，不会退回美国视角；
 // 2. 社区实测池：可选公开为 /cn-verified，新复刻的人没有自己的实测时先用它。
-import { filterEntriesByIsp, summarizeIpScores } from "./ip-feedback.js";
+import { filterEntriesByIsp, ipScoreKey, scoreForIpPort, summarizeIpScores, validPort } from "./ip-feedback.js";
 import { isMeasuredOk, readRttDropMs } from "./node-filter.js";
 
 export const CN_VERIFIED_KEY = "CN_VERIFIED";
@@ -15,11 +15,13 @@ export const SNAPSHOT_MIN = 10;
 function rankList(entries, portOf, { now, rttDropMs }) {
   const scores = summarizeIpScores(entries, { now });
   const list = [];
-  for (const [address, score] of scores) {
+  for (const [key, score] of scores) {
     if (!isMeasuredOk(score, rttDropMs)) continue;
+    const address = score.address || String(key).split("|")[0];
     list.push({
       address,
-      port: portOf(address),
+      // P-21: 成绩条目自带端口时用成绩端口，不再按地址从池里回填第一个端口
+      port: validPort(score.port) ?? portOf(address),
       rtt: Math.round(score.rtt * 10) / 10,
       colo: score.colo || "",
       successRate: score.successRate,
@@ -105,12 +107,15 @@ export async function readSnapshot(kv, key = CN_VERIFIED_KEY) {
 export function applySnapshotFallback(nodes, scores, snapshotItems, { penalty = 50, source = "cn-snapshot" } = {}) {
   const outNodes = Array.isArray(nodes) ? nodes.slice() : [];
   const outScores = new Map(scores || []);
-  const known = new Set(outNodes.map((node) => node.address));
+  const nodeKey = (address, port) => ipScoreKey(address, validPort(port) ?? 443);
+  const known = new Set(outNodes.map((node) => nodeKey(node.address, node.port)));
   for (const item of snapshotItems) {
-    const current = outScores.get(item.address);
+    const current = scoreForIpPort(outScores, item.address, item.port);
     if (current && (current.unreachable || Number.isFinite(Number(current.rtt)))) continue;
     const rtt = Number(item.rtt);
-    outScores.set(item.address, {
+    outScores.set(ipScoreKey(item.address, item.port), {
+      address: item.address,
+      port: validPort(item.port),
       rtt,
       colo: item.colo || undefined,
       samples: 1,
@@ -120,8 +125,10 @@ export function applySnapshotFallback(nodes, scores, snapshotItems, { penalty = 
       stale: true,
       rank: (Number.isFinite(Number(item.rank)) ? Number(item.rank) : rtt) + penalty,
     });
-    if (!known.has(item.address)) {
-      known.add(item.address);
+    // P-21: 同 IP 不同端口是不同节点，快照兜底按 IP+端口判断是否已有
+    const key = nodeKey(item.address, item.port);
+    if (!known.has(key)) {
+      known.add(key);
       outNodes.push({ address: item.address, port: Number(item.port) || 443, name: item.address, source });
     }
   }

@@ -9,7 +9,7 @@ import { requireReadAuth } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
 import { SUB_CACHE_PARAMS, cachedTextResponse, jsonResponse, matchPublicEdgeCache, privateTextResponse, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { formatEdgeNodeName } from "../utils/colo.js";
-import { loadIpScores, normalizeIsp } from "./ip-feedback.js";
+import { ipScoreKey, loadIpScores, normalizeIsp, scoreForNode, validPort } from "./ip-feedback.js";
 import { applySnapshotFallback, CN_COMMUNITY_KEY, CN_VERIFIED_KEY, readSnapshot, snapshotList } from "./cn-verified.js";
 import { applyHostRotation, readHostHealth, rotationEnabled } from "./host-health.js";
 import { getNodeConfig, getNodeConfigFromUrl, nodeConfigToTemplate, validateNodeConfig } from "../config/nodes.js";
@@ -339,9 +339,10 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     // 待验证反代池里国内实测 ok 的才并入（不在 BEST_IPS 里的）
     if (!sampleMode && scores && scores.size > 0) {
       const dropMs = readRttDropMs(env);
-      const known = new Set(nodes.map((node) => node.address));
+      const nodeKey = (node) => ipScoreKey(node.address, validPort(node.port) ?? 443);
+      const known = new Set(nodes.map(nodeKey));
       const pending = (await readPendingCnIps(env.SUB_KV).catch(() => []))
-        .filter((node) => !known.has(node.address) && isMeasuredOk(scores.get(node.address), dropMs))
+        .filter((node) => !known.has(nodeKey(node)) && isMeasuredOk(scoreForNode(scores, node), dropMs))
         .map(({ pendingCn, ...node }) => ({ ...node, name: node.address, source: node.source }));
       nodes = [...nodes, ...pending];
     }
@@ -349,7 +350,7 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     if (!sampleMode) {
       const dropMs = readRttDropMs(env);
       const floor = readMinNodes(env);
-      const countOk = () => nodes.filter((node) => isMeasuredOk(scores?.get(node.address), dropMs)).length;
+      const countOk = () => nodes.filter((node) => isMeasuredOk(scoreForNode(scores, node), dropMs)).length;
       if (countOk() < floor) {
         ({ nodes, scores } = applySnapshotFallback(nodes, scores, snapshotList(await readSnapshot(env.SUB_KV, CN_VERIFIED_KEY), isp), { penalty: 50, source: "cn-snapshot" }));
         // 先过白名单再判断够不够，免得白名单外的快照节点把社区池兜底挡掉
@@ -378,7 +379,14 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   const limit = getLimit(url, edgeProbe ? PROBE_MAX_NODES : MAX_NODES);
   if (sampleMode) {
     // 显式 mode=sample 才随机抽样（可选玩法，不再是 edgetunnel 的默认行为）
-    nodes = sampleNodes(colosFiltered, { limit, scores, env });
+    // P-22: 落地白名单是输出约束，sample 同样只从「已证明落地」节点里抽；一个都没有就显式空结果（503），不拿未证明节点凑数
+    if (landing) {
+      const dropMs = readRttDropMs(env);
+      const proven = colosFiltered.filter((node) => isMeasuredOk(scoreForNode(scores, node), dropMs));
+      nodes = proven.length > 0 ? sampleNodes(proven, { limit, scores, env }) : [];
+    } else {
+      nodes = sampleNodes(colosFiltered, { limit, scores, env });
+    }
   } else if (rankOff) {
     nodes = colosFiltered.slice(0, limit);
   } else {
@@ -389,8 +397,10 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   // P2-6: ?ip6=1 追加未实测 IPv6（不占 limit 名额、不进排名抽样；探测旁路不混入）
   if (!edgeProbe && url.searchParams.get("ip6") === "1") {
     const v6Nodes = await readBestIpsV6(env.SUB_KV);
+    // P-22: 落地白名单开启时 ip6 追加只收能证明落地的节点（带 colo 且在白名单内）；当前 v6 池条目没有 colo，就一个都不追加，也绝不拿 v6 把已空的结果「救」成 200
+    const v6Candidates = landing ? v6Nodes.filter((node) => isAllowedLanding(node.colo || node.userColo, landing)) : v6Nodes;
     // P-38: ip6 追加同样过 TLS 端口过滤，非 TLS 端口的 v6 节点进不了 TLS 订阅，不混进来
-    nodes = [...nodes, ...dropTlsPortMismatch(v6Nodes.map((node) => withPreferredPort({ ...node, name: `[IPv6] ${node.name || node.address}` }, portOrder)), template)];
+    nodes = [...nodes, ...dropTlsPortMismatch(v6Candidates.map((node) => withPreferredPort({ ...node, name: `[IPv6] ${node.name || node.address}` }, portOrder)), template)];
   }
   // 多域名轮换（可选，SUB_ROTATE_HOSTS=1）：节点的 host/sni 只用该运营商国内体检没被墙的域名
   if (!edgeProbe) {
