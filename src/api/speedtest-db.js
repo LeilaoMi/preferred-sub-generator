@@ -3,6 +3,10 @@ const KV_MAX_ENTRIES = 500;
 const DEFAULT_LIMIT = 100;
 const DEFAULT_DAYS = 14;
 const MAX_DAYS = 90;
+// P-11: D1 保留清理。loadFeedback 最多读 90 天，所以保留窗口与可读窗口对齐（90 天）再加行数上限，
+// 避免匿名回测把表写无限大、吃满 D1 免费额度。每次插入后顺带清理（无待删行时 DELETE 不改数据）。
+export const SPEED_FEEDBACK_RETENTION_DAYS = 90;
+export const SPEED_FEEDBACK_MAX_ROWS = 5000;
 
 const D1_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS speed_feedback (
@@ -38,9 +42,49 @@ export function clampOptions({ days, limit } = {}) {
 }
 
 // 加盐：IPv4 只有 43 亿个，不加盐的 SHA-256 前缀可以穷举反查出访客 IP。
-// 盐取 IP_HASH_SALT，没配就用已有的 SUB_TOKEN（部署者私有、别人拿不到），都没有时退回不加盐。
+// P-33 硬保证（Cue 1946 收口）：盐只认部署级环境变量——IP_HASH_SALT 没配就用 SUB_TOKEN
+// （部署者私有、别人拿不到）。两者都是部署时固定的 Pages 环境变量，所有 isolate / PoP
+// 读到的都是同一把，不存在分叉可能。KV 预置盐不再被运行时读取：KV 是最终一致存储、
+// 没有 CAS，「在某个 PoP 回读到了同一把」证明不了另一个 PoP 读到同一把，拿它落库的
+// 哈希可能不可比。两样环境盐都没有时直接拒绝（调用方回 503、不落库），绝不自铸随机盐——
+// 自铸盐只在本 isolate 成立，与别处存下的哈希不可比。
+// Cue 2008：候选盐先 trim，只有长度 ≥16 才可用——空白/过短的 IP_HASH_SALT 视为未配置，
+// 不覆盖有效的 SUB_TOKEN；SUB_TOKEN 兜底同样要求 trim 后 ≥16，两处都不达标就没有可用盐。
+const MIN_HASH_SALT_LENGTH = 16;
+
+function usableHashSalt(value) {
+  const trimmed = String(value || "").trim();
+  return trimmed.length >= MIN_HASH_SALT_LENGTH ? trimmed : "";
+}
+
 export function hashSalt(env = {}) {
-  return String(env?.IP_HASH_SALT || env?.SUB_TOKEN || "");
+  return usableHashSalt(env?.IP_HASH_SALT) || usableHashSalt(env?.SUB_TOKEN);
+}
+
+function hashSaltUnavailable(error) {
+  const err = new Error("hash salt unavailable");
+  err.code = "HASH_SALT_UNAVAILABLE";
+  if (error !== undefined) err.cause = error;
+  return err;
+}
+
+export async function resolveHashSalt(env = {}) {
+  const configured = hashSalt(env);
+  if (configured) return configured;
+  throw hashSaltUnavailable();
+}
+
+// 手动维护/测试用：按年龄 + 行数上限修剪（NOT IN 子查询在满表时约读全表，只适合低频手动调用）。
+// insertFeedback 热路径不再每次写后调用它（额度放大账见 insertFeedback）。
+export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString(), maxRows = SPEED_FEEDBACK_MAX_ROWS) {
+  const cap = Number.isInteger(maxRows) && maxRows > 0 ? maxRows : SPEED_FEEDBACK_MAX_ROWS;
+  const nowMs = Date.parse(nowIso);
+  const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoff = new Date(baseMs - SPEED_FEEDBACK_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await db.prepare("DELETE FROM speed_feedback WHERE created_at < ?").bind(cutoff).run();
+  await db
+    .prepare(`DELETE FROM speed_feedback WHERE id NOT IN (SELECT id FROM speed_feedback ORDER BY id DESC LIMIT ${cap})`)
+    .run();
 }
 
 export async function hashClientIp(ip, salt = "") {
@@ -52,14 +96,29 @@ export function isD1(env) {
   return Boolean(env?.SPEED_DB);
 }
 
+export const SPEED_FEEDBACK_PRUNE_BATCH = 500;
+
 export async function insertFeedback(env, entry) {
   if (isD1(env)) {
     await ensureD1Schema(env.SPEED_DB);
-    await env.SPEED_DB
-      .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null)
-      .run();
-    return "d1";
+    // P-11 all 单（额度账）：旧守卫每写 COUNT(*) 全表（覆盖索引约 5000 行读）+ NOT IN 全表修剪（约 1 万行读），
+    // 满表时单次匿名写约 1.5 万行读，约 330 次/天打满 D1 免费读额度。改用 MAX(id)-MIN(id)+1 估计行数：
+    // id 自增、删除只删最旧 id 前缀，估计值恒等于真实行数。注意守卫里的 MAX/MIN 必须拆成两个标量子查询
+    // （见下方 SQL）：本地 SQLite 3.53.1 EXPLAIN 实测单聚合 MAX-MIN 是 SCAN 覆盖索引、拆分后是 SEARCH
+    // 主键端点；真实 D1 rows_read 禁调生产未测，不宣称个位数读行。
+    // 守卫仍在单条 INSERT...SELECT 内原子判定，并发插入等价串行、不会超上限；只有被守卫挡下
+    // （表满）才批量删除最旧 500 行腾位后重试，修剪成本摊薄到约每写 1 行扫描。仍失败向上抛错回 503。
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      const result = await env.SPEED_DB
+        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT MAX(id) FROM speed_feedback), 0) - COALESCE((SELECT MIN(id) FROM speed_feedback), 0) + 1 < ?")
+        .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null, SPEED_FEEDBACK_MAX_ROWS)
+        .run();
+      if (result?.meta?.changes !== 0) return "d1";
+      await env.SPEED_DB
+        .prepare(`DELETE FROM speed_feedback WHERE id IN (SELECT id FROM speed_feedback ORDER BY id ASC LIMIT ${SPEED_FEEDBACK_PRUNE_BATCH})`)
+        .run();
+    }
+    throw new Error("speed feedback storage is at capacity");
   }
 
   const existing = await env.SUB_KV.get(FEEDBACK_KEY);

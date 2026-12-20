@@ -195,16 +195,16 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 
 ### Cloudflare Pages 环境变量
 
-这些变量只在 Pages 项目里配置才生效，填在 GitHub Actions 里无效。改完需要重新部署（push 一次或手动运行 Deploy）才生效。
+这些变量只在 Pages 项目里配置才生效，填在 GitHub Actions 里无效——但 `SUB_PUBLIC` 是例外，见下方该行：它以 GitHub 仓库变量为持久来源，部署时写入运行时配置。改完需要重新部署（push 一次或手动运行 Deploy）才生效。
 
 部署以 `wrangler.toml` 作为 Pages 项目配置的唯一来源，文件里没有 `[vars]`，控制台中的明文变量可能在部署时被清除，加密变量不受影响。建议所有变量都以「加密 / Secret」类型添加。
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP） |
+| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP）。关闭匿名时以仓库变量 `vars.SUB_PUBLIC` 为持久来源（设为 `0`）：部署工作流把它传给 bootstrap 写进运行时 `wrangler.toml` 的 `[vars]` 并随部署生效；Pages 仪表盘变量仅作同值镜像，只设仪表盘明文变量可能在部署时被清掉、不会持久生效 |
 | `SUB_READ_TOKEN` | 空 | 只读 token（`?t=` 或 `Authorization: Bearer`），用于订阅类接口 |
 | `SUB_TOKEN` | 空 | 管理 token，用于 `/health/full`、`/api/template`、`/api/ip-feedback` 等；也可以用 `/setup.html` 存进 KV |
-| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位） |
+| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位，建议 16 位以上随机串，部署清单必勾）；15 分钟窗口内错满 5 次锁定（锁至窗口内最早一行失败时间 +15 分钟）。计数后端只有 D1 一档：必须绑定 `SPEED_DB`（D1），用 `setup_failures` 单语句条件插入门控（错误落行与正确码发 token 前的占位同语句原子判定，窗口内第 5 条失败落行即达到锁定条件、锁定时正确码占位失败同样回 429；成功顺序是 claim（独占门控）→ 条件已发行标记落库（独立永久行，单语句条件插入：本次 claim 行仍在且在 D1 语句执行瞬间仍在 TTL 内（服务端时钟判定，不用客户端冻结时刻）、场上无任何已发行标记、窗口内失败 <5 才落标记，这是发 token 的线性化点；条件插入回执已确认即继续、无需回读，抛错时按本请求 claim 派生的精确标记值回读认领（只认己值，他人标记不认领并按已发行/在途分流，无标记才重试，读不懂先撤可能已落的标记行再回 503）；标记确认前绝不写 KV token）→ 写 token（同值重试，终极失败不撤标记+释放 claim 回 503（报错证明不了 KV 没落字，撤标记会丢跨实例发行凭据；失败行此时从未被删、计数天然不丢，真没落字时标记同样留守，只能经显式人工恢复后重发））→ 写成功后删 claim 行并条件清理失败行（清理再失败只告警，标记与 token 已成立、留待 prune）：两个正确请求并发至多一个 claim 落库、至多一个标记落地，在途的另一个正确请求回 409、已发行后回 403，不依赖最终一致的 KV 有没有读到新 token；已发行标记不会随年龄或单次 KV miss 自动删除（KV 跨位置传播没有硬上限，单次读不到 token 不能证明未落字）：发行中断或写 token 结果不明时标记留守，后续正确请求一律回 403 不重发，只有部署者显式人工恢复后才可重新发行；标记门控被拒（锁在 claim 与标记之间成立）回 429，锁回读出错保守回 429；如需重置网页设置，须同时删掉该已发行标记行（或直接改用 `SUB_TOKEN` 环境变量），跨 isolate 硬保证）；未绑 D1 时网页设置直接回 503 拒绝（KV 最终一致、无全局原子锁，不做计数回退），请绑定 D1 或直接设置 `SUB_TOKEN` |
 | `SUB_RELAY_BONUS_MS` | `60` | 反代 IP（`relay-*`、`cmliu*` 源）国内实测通过时的排序加分（ms），`0` 关闭；负数 / 非法回退为 60，上限 200 |
 | `SUB_LANDING` | 跟随 Actions | 落地白名单；不填时使用 China Probe 写入 KV 的那份 |
 | `SUB_DEFAULT_ISP` | 跟随 Actions | 默认运营商；不填时使用 China Probe 写入 KV 的那份 |
@@ -221,7 +221,7 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `SUB_TOKEN_ROTATE_DAYS` | 只读 token 按天数周期自动派生轮换，默认关闭 |
 | `SUB_ALLOWED_IPS` | token 鉴权接口的来源 IP 白名单，逗号分隔 |
 | `ALLOW_QUERY_TOKEN` | `1`：管理接口额外接受 `?token=`（默认只接受 `Authorization: Bearer`） |
-| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时不加盐 |
+| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；候选值先 trim，只有 trim 后至少 16 位才可用——`IP_HASH_SALT` 空白/过短视为未配置、回退到同样要求 trim 后至少 16 位的 `SUB_TOKEN`，绝不覆盖有效的 `SUB_TOKEN`。只认这两个部署级环境变量（所有 isolate/PoP 读同一值，硬保证一致）；两处都不达标时拒绝本次反馈回 503、不落库，绝不读 KV 里预置的盐、也不自铸随机盐——KV 最终一致证明不了各 PoP 读到同一把盐，拿分叉盐落库的哈希不可比。部署 bootstrap 的 `configured` 只认它本次运行环境里的盐，盐仅写在已提交的 `wrangler.toml` 里不计入、也不会被生成的部署文件带上（这条只影响 bootstrap 的告警口径，在 Pages 机密里配置的盐一切照常）。老部署若此前靠 bootstrap 预置的 KV 盐运行，升级前请先在 Pages 环境变量里配好 `IP_HASH_SALT`（至少 16 位随机串）并重新部署；换盐后历史访客哈希不可比（属预期） |
 | `SUB_RTT_DROP_MS` | 实测延迟超过该值不算通过，默认 `1000` |
 | `SUB_PREFERRED_PORTS` | 覆盖端口优先顺序，如 `443,8443,2053` |
 | `SUB_ROTATE_HOSTS` / `CHECK_HOSTS` | 与 Actions 同名变量含义相同，Pages 端优先 |
@@ -337,11 +337,12 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 ## 安全
 
-- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。在 Pages 设 `SUB_PUBLIC=0` 后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。
+- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。部署侧生效 `SUB_PUBLIC=0`（即仓库变量 `vars.SUB_PUBLIC` 已设为 `0` 并重新部署一次）后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。公开模式下匿名 `/sub` 响应会经 Cache API 存入边缘缓存 600 秒（代码显式 match/put、缓存键含订阅格式并带 `Vary: User-Agent`；带 token 的响应不缓存），`/best`、`/versions` 同样走 Cache API 但只保留 60 秒；匿名读另有 60 次/分钟限流，edgetunnel 旁路同样计数。
 - **管理 token 只走请求头。** 管理接口默认只接受 `Authorization: Bearer`，不要把管理 token 拼进 URL 或客户端订阅。
-- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
+- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位，建议 16 位以上）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。设置码 15 分钟窗口内错满 5 次锁定（锁至窗口内最早一行失败时间 +15 分钟）。计数只有 D1 一档：必须绑定 `SPEED_DB`，用 `setup_failures` 单语句条件插入门控（跨 isolate 原子判定，窗口内第 5 条失败落行即回 429，锁定时正确码占位失败同样回 429；成功顺序是 claim（独占门控）→ 条件已发行标记落库（独立永久行，单语句条件插入：本次 claim 行仍在且在 D1 语句执行瞬间仍在 TTL 内（服务端时钟判定，不用客户端冻结时刻）、场上无任何已发行标记、窗口内失败 <5 才落标记，这是发 token 的线性化点；条件插入回执已确认即继续、无需回读，抛错时按本请求 claim 派生的精确标记值回读认领（只认己值，他人标记不认领并按已发行/在途分流，无标记才重试，读不懂先撤可能已落的标记行再回 503）；标记确认前绝不写 KV token）→ 写 token（同值重试，终极失败不撤标记+释放 claim 回 503（报错证明不了 KV 没落字，撤标记会丢跨实例发行凭据；失败行此时从未被删、计数天然不丢，真没落字时标记同样留守，只能经显式人工恢复后重发））→ 写成功后删 claim 行并条件清理失败行（清理再失败只告警，标记与 token 已成立、留待 prune）：两个正确请求并发至多一个 claim 落库、至多一个标记落地，在途的另一个正确请求回 409、已发行后回 403，不依赖最终一致的 KV 有没有读到新 token；已发行标记不会随年龄或单次 KV miss 自动删除（KV 跨位置传播没有硬上限，单次读不到 token 不能证明未落字）：发行中断或写 token 结果不明时标记留守，后续正确请求一律回 403 不重发，只有部署者显式人工恢复后才可重新发行；标记门控被拒（锁在 claim 与标记之间成立）回 429，锁回读出错保守回 429；如需重置网页设置，须同时删掉该已发行标记行（或直接改用 `SUB_TOKEN` 环境变量））；未绑 D1 时网页设置回 503 拒绝，不回退 KV 计数（KV 最终一致、无全局原子锁，无法承诺硬上限）。锁满自动过期。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
+- **网页设置发行中断的人工恢复（显式操作，自动路径不会做）。** 若某次设置在标记落库后中断、或写 token 结果不明回 503 后页面提示已发行：先在 Pages 绑定的 KV 命名空间里查 `ADMIN_TOKEN_SHA256` 是否有值——有值说明已经落字，不要删标记重发（当时提交的明文就是管理 token；明文丢失改走 `SUB_TOKEN` 环境变量）。确认没有值且要放弃那次发行时，在 D1 控制台执行 `SELECT at FROM setup_failures WHERE at < -4000000000000` 定位已发行标记行（正常至多一行；编码 `at = -(4000000000000 + claimAtMs)`，解码 `claimAtMs = -at - 4000000000000` 即那次 attempt 的 epoch 毫秒，claim 行在 `(-4000000000000, 0)`、失败行为正数，不要误删），再按精确值执行 `DELETE FROM setup_failures WHERE at = <该行 at 值>` 只删这一行，最后重新打开 `/setup.html` 用 `SETUP_CODE` 设置新 token（或改配 `SUB_TOKEN` 环境变量）。在单个 PoP 读不到 KV token（stale miss）不算确认未落字，等多久也不能代替这一步显式人工删除。
 - **状态页打码。** `/status` 对匿名访问只显示 `a***.example.com` 这样的域名。
-- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时不加盐，建议单独设置 `IP_HASH_SALT`。未绑定 D1 时，匿名测速结果不落库。
+- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐只认部署级环境变量里 trim 后至少 16 位的值（优先 `IP_HASH_SALT`，未设/空白/过短时回退同样至少 16 位的 `SUB_TOKEN`，空白/过短盐不覆盖有效 `SUB_TOKEN`）；两处都不达标时拒绝落库回 503（不读 KV 预置盐、不自铸盐——KV 最终一致无法证明各 PoP 读到同一把盐）。未绑定 D1 时，匿名测速结果不落库；绑定 D1 时匿名回测限流 3 次/分钟，表最多 5000 行：插入守卫用 `MAX(id)-MIN(id)+1` 索引估计行数单语句原子封顶（并发不超上限；守卫的 MAX/MIN 拆为两个标量子查询，本地 SQLite EXPLAIN 实测走主键端点查找、单聚合写法则扫覆盖索引，真实 D1 rows_read 未测、禁调生产不宣称个位数读行），满员才批量修剪最旧 500 行，不再靠每写全表清理；失败则本次不落库并回 503。内存限流按 isolate 计数，要硬限流请在 Zone/WAF 层加规则。
 - **静态页面安全头。** `public/_headers` 禁止被 iframe 嵌入并带 CSP；`robots.txt` 禁止索引。
 - **仓库扫描。** Security 工作流在 push 与 PR 上做密钥泄露与代码扫描。请勿把真实 UUID、token 提交进仓库。
 
@@ -388,7 +389,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 <details>
 <summary><b>改了 Actions 变量，订阅没变化？</b></summary>
 
-变量在下一轮对应工作流运行后才生效，可以在 Actions 页手动运行一次。另外确认变量填对了地方：`SUB_RELAY_BONUS_MS`、`SUB_PUBLIC`、`SUB_VERIFIED_DAYS` 这类是 **Pages 环境变量**，填在 Actions 里无效。
+变量在下一轮对应工作流运行后才生效，可以在 Actions 页手动运行一次。另外确认变量填对了地方：`SUB_RELAY_BONUS_MS`、`SUB_VERIFIED_DAYS` 这类是 **Pages 环境变量**，填在 Actions 里无效；`SUB_PUBLIC` 是例外——它填在 GitHub 仓库变量（Settings → Secrets and variables → Actions → Variables，即 `vars.SUB_PUBLIC`），部署时传给 bootstrap 写进运行时 `[vars]` 才持久生效，只填 Pages 仪表盘明文变量会被部署清掉。
 
 </details>
 

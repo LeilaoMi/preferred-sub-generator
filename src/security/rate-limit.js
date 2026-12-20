@@ -28,8 +28,11 @@ function cleanupBuckets(now) {
   }
 }
 
-export function checkRateLimit(request) {
-  const ip = getClientIp(request);
+// options 允许分用途限流：keyPrefix 隔离不同端点的桶，maxAttempts/windowMs/blockMs 覆盖默认阈值。
+// 注意这仍是单 isolate 内存计数（跨 isolate 不共享），只作第一道闸；跨 isolate 的持久限制见各端点自己的 KV/D1 逻辑。
+export function checkRateLimit(request, { keyPrefix = "", maxAttempts = MAX_ATTEMPTS, windowMs = WINDOW_MS, blockMs = BLOCK_MS } = {}) {
+  const rawIp = getClientIp(request);
+  const ip = keyPrefix ? `${keyPrefix}:${rawIp}` : rawIp;
   const now = Date.now();
   cleanupBuckets(now);
   let bucket = buckets.get(ip);
@@ -44,16 +47,17 @@ export function checkRateLimit(request) {
     return { allowed: false, status: 429, error: `Too many attempts. Try again in ${remaining}s` };
   }
 
-  if (now - bucket.windowStart > WINDOW_MS) {
+  if (now - bucket.windowStart > windowMs) {
     bucket.attempts = 0;
     bucket.windowStart = now;
   }
 
   bucket.attempts += 1;
 
-  if (bucket.attempts > MAX_ATTEMPTS) {
-    bucket.blockedUntil = now + BLOCK_MS;
-    return { allowed: false, status: 429, error: "Too many attempts. Blocked for 5 minutes" };
+  if (bucket.attempts > maxAttempts) {
+    bucket.blockedUntil = now + blockMs;
+    const blockedFor = blockMs === BLOCK_MS ? "5 minutes" : `${Math.round(blockMs / 1000)}s`;
+    return { allowed: false, status: 429, error: `Too many attempts. Blocked for ${blockedFor}` };
   }
 
   return { allowed: true };

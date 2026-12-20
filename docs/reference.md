@@ -83,13 +83,15 @@
 | `GET /api/template` | 管理 token | 只读展示 Pages 的 `VLESS_*` 节点配置及风险提示（如 SNI 为 `workers.dev`） |
 | `POST /api/template` | 管理 token | 已停用，返回 410。节点配置请改 Pages 环境变量 |
 | `GET /api/admin-setup` | 公开 | 返回是否需要设置、网页设置是否开启 |
-| `POST /api/admin-setup` | 设置码 | JSON `{ setupCode, token }`；token 12–128 位，KV 只存 SHA-256；已设置或已配 `SUB_TOKEN` 时拒绝 |
+| `POST /api/admin-setup` | 设置码 | JSON `{ setupCode, token }`；token 12–128 位，KV 只存 SHA-256；已设置或已配 `SUB_TOKEN` 时拒绝；15 分钟窗口内错满 5 次锁定 15 分钟（429，锁至窗口内最早一行时间+15 分钟）、锁满自动过期；计数必须绑 `SPEED_DB`（D1）：`setup_failures` 单语句条件插入原子门控（跨 isolate 硬保证），成功顺序是 claim（独占门控）→ 条件已发行标记落库（独立永久行，单语句条件插入：本次 claim 行仍在且在 D1 语句执行瞬间仍在 TTL 内（服务端时钟判定，不用客户端冻结时刻）、场上无任何已发行标记、窗口内失败 <5 才落标记，这是发 token 的线性化点；条件插入回执已确认即继续、无需回读，抛错时按本请求 claim 派生的精确标记值回读认领（只认己值，他人标记不认领并按已发行/在途分流，无标记才重试，读不懂先撤可能已落的标记行再回 503）；标记确认前绝不写 KV token）→ 写 token（同值重试，终极失败不撤标记+释放 claim 回 503（报错证明不了 KV 没落字，撤标记会丢跨实例发行凭据；失败行此时从未被删、计数天然不丢，真没落字时标记同样留守，只能经显式人工恢复后重发））→ 写成功后删 claim 行并条件清理失败行（清理再失败只告警，标记与 token 已成立、留待 prune）：两个正确请求并发至多一个 claim 落库、至多一个标记落地，在途的另一个正确请求回 409、已发行后回 403，不依赖最终一致的 KV 有没有读到新 token；已发行标记不会随年龄或单次 KV miss 自动删除（KV 跨位置传播没有硬上限，单次读不到 token 不能证明未落字）：发行中断或写 token 结果不明时标记留守，后续正确请求一律回 403 不重发，只有部署者显式人工恢复后才可重新发行；标记门控被拒（锁在 claim 与标记之间成立）回 429，锁回读出错保守回 429；如需重置网页设置，须同时删掉该已发行标记行（或直接改用 `SUB_TOKEN` 环境变量）；未绑 D1 时回 503 拒绝、不回退 KV 计数，见 cloudflare-setup.md |
 | `POST /api/ip-feedback` | 管理 token | 回传逐 IP 实测 `{ results: [{ address, port, rtt, colo, region, speed, ok }] }`，单次最多 200 条 |
-| `GET /api/ip-feedback` | 管理 token | 按 IP 聚合的评分，`days` 默认 14、最多 90 |
-| `POST /api/speedtest-feedback` | 公开 / 管理 token | 浏览器测速结果 `{ speedMbps, colo, ipCountry }`。绑定 D1 时公开写入；未绑定 D1 时只接受管理 token，匿名请求返回 202 且不落库 |
+| `GET /api/ip-feedback` | 管理 token | 按 IP+端口聚合的评分（key 为 `IP\|port`，无端口的旧记录按裸 IP 兼容），`days` 默认 14、最多 90 |
+| `POST /api/speedtest-feedback` | 公开 / 管理 token | 浏览器测速结果 `{ speedMbps, colo, ipCountry }`。绑定 D1 时公开写入（匿名限流 3 次/分钟，表最多 5000 行，满员时批量删最旧 500 行；90 天清理只在手动 prune 时执行）；未绑定 D1 时只接受管理 token，匿名请求返回 202 且不落库。访客 IP 只存加盐哈希，盐只认部署级环境变量里 trim 后至少 16 位的值（优先 `IP_HASH_SALT`，未设/空白/过短时回退同样至少 16 位的 `SUB_TOKEN`，空白/过短盐不覆盖有效 `SUB_TOKEN`），不读 KV 预置盐、也不自行铸盐；两处都不达标时回 503、不落库 |
 | `GET /api/speedtest-feedback` | 管理 token | 测速汇总与按天趋势，`days` 默认 14、最多 90，`limit` 默认 100、最多 1000 |
 
-`/api/template`、`POST /api/admin-setup`、`POST /api/ip-feedback`、`POST /api/speedtest-feedback` 带基础限流（每 IP 每分钟 10 次，超出封禁 5 分钟）。
+已发行标记的人工恢复：`setup_failures` 中 `at < -4000000000000` 的行不会随年龄或单次 KV miss 自动删除（编码 `at = -(4000000000000 + claimAtMs)`，内嵌那次 claim 的 epoch 毫秒）。发行中断或写 token 结果不明时标记留守、后续正确请求回 403，只能由部署者按 cloudflare-setup.md 第 3 节的显式步骤（先查 KV 的 `ADMIN_TOKEN_SHA256` 是否有值，再按精确 at 值删一行）恢复，或直接改用 `SUB_TOKEN` 环境变量。
+
+`/api/template`、`POST /api/admin-setup`、`POST /api/ip-feedback`、`POST /api/speedtest-feedback` 带基础限流（每 IP 每分钟 10 次，超出封禁 5 分钟），限流计数在单个 isolate 内存里、跨 isolate 不共享。匿名测速回测另有 3 次/分钟严限流；公开模式下匿名 `/sub`、`/best`、`/versions` 读另有 60 次/分钟限流，`/sub` 响应可边缘缓存 600 秒（带 token 时不缓存）。缓存键白名单：`/sub` 含 `n/type/net/mode/colo/rank/isp/ip6/wrap/version` 与模板参数 `uuid/sni/host/path/port/security`（不同模板不共键）；`/best`、`/versions` 不含模板参数（垃圾 `uuid` 不另开键），`/versions` 按解析后的 `n` 值共键（非法/超上限的 `n` 与其默认值同键）；白名单外的参数不进键。
 
 ## 鉴权模型
 

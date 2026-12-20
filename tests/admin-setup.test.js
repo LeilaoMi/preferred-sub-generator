@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { handleAdminSetupGet, handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_ADMIN_TOKEN_KEY, requireAuthAsync, sha256Hex } from "../src/security/auth.js";
+import { createSetupD1, listFakeKv } from "./helpers/fakes.js";
 
 let ipCounter = 0;
 function uniqueIp() {
@@ -15,7 +16,10 @@ function createEnv(extra = {}) {
     SUB_KV: {
       async get(key) { return data.has(key) ? data.get(key) : null; },
       async put(key, value) { data.set(key, value); },
+      async delete(key) { data.delete(key); },
+      async list(options) { return listFakeKv(data, options); },
     },
+    SPEED_DB: createSetupD1().SPEED_DB,
     _data: data,
     SETUP_CODE: "setup-code-123",
     ...extra,
@@ -46,6 +50,15 @@ function authedRequest(token, ip) {
 test("setup GET 报告未设置状态", async () => {
   const response = await handleAdminSetupGet(new Request("https://example.com/api/admin-setup"), createEnv());
   assert.deepEqual(await response.json(), { setupRequired: true, setupEnabled: true });
+});
+
+test("setup 未绑 D1 时 GET 报不可用、POST 回 503 且不写 token（无 KV 计数回退）", async () => {
+  const env = createEnv({ SPEED_DB: undefined });
+  const state = await handleAdminSetupGet(new Request("https://example.com/api/admin-setup"), env);
+  assert.deepEqual(await state.json(), { setupRequired: true, setupEnabled: false });
+  const res = await handleAdminSetupPost(setupRequest("this-is-a-long-test-token"), env);
+  assert.equal(res.status, 503);
+  assert.equal(env._data.has(KV_ADMIN_TOKEN_KEY), false);
 });
 
 test("setup 拒绝过短 token 且不写入 KV", async () => {

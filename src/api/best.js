@@ -1,5 +1,6 @@
 import { requireReadAuth } from "../security/auth.js";
-import { jsonResponse, unauthorizedResponse } from "../utils/response.js";
+import { checkRateLimit } from "../security/rate-limit.js";
+import { jsonResponse, matchPublicEdgeCache, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { readBestIpsVersion } from "./kv.js";
 import { loadIpScores } from "./ip-feedback.js";
 import { filterNodesByColo, parseColoFilter, orderNodesByMeasurement } from "./node-filter.js";
@@ -11,6 +12,21 @@ const MAX_POOL_NODES = 300;
 export async function handleBest(request, env) {
   const auth = await requireReadAuth(request, env);
   if (!auth.authorized) return unauthorizedResponse();
+  // P-09: 公开模式下匿名读加一道限流，响应允许边缘缓存 60 秒（带 token 的请求仍不缓存）
+  if (auth.public) {
+    const readRate = checkRateLimit(request, { keyPrefix: "best-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
+    if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
+  }
+
+  // P-09 复审：公开响应除 Cache-Control 头外显式走 Cache API match/put；
+  // 键含全部查询参数与 cf colo（colo=AUTO 时正文随请求机房变化），凭据参数已剔除。
+  const cacheKey = auth.public
+    ? publicCacheKey(request, { extras: { __cfcolo: String(request.cf?.colo || "") } })
+    : null;
+  if (cacheKey) {
+    const hit = await matchPublicEdgeCache(cacheKey);
+    if (hit) return hit;
+  }
 
   const url = new URL(request.url);
   const requested = Number(url.searchParams.get("n") || 20);
@@ -45,12 +61,14 @@ export async function handleBest(request, env) {
       }
     : undefined;
 
-  return jsonResponse({
+  const response = jsonResponse({
     nodes: slice,
     total: filtered.nodes.length,
     version: version || "current",
     measured,
     ...(droppedUnreachable > 0 ? { droppedUnreachable } : {}),
     ...(filterInfo ? { filter: filterInfo } : {}),
-  });
+  }, 200, auth.public ? { "Cache-Control": "public, max-age=60" } : { "Cache-Control": "private, no-store" });
+  if (cacheKey && response.ok) await putPublicEdgeCache(cacheKey, response);
+  return response;
 }

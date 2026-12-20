@@ -39,6 +39,8 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_NAMESPACE_ID: ${{ secrets.CLOUDFLARE_NAMESPACE_ID }}
           PAGES_PROJECT: ${{ vars.PAGES_PROJECT }}
+          # P-10: 把 SUB_PUBLIC 写进仓库变量，bootstrap 会渲染进 wrangler.toml [vars]，部署不再清掉仪表盘明文变量
+          SUB_PUBLIC: ${{ vars.SUB_PUBLIC }}
 
       - name: Deploy to Cloudflare Pages
         run: npx -y wrangler@4 pages deploy public --project-name="$PAGES_PROJECT" --branch=main

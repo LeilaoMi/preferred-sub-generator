@@ -60,3 +60,37 @@ test("D1 建不了时去掉绑定，回传降级为 KV", async () => {
   assert.equal(r.d1.skipped, true);
   assert.doesNotMatch(await fs.readFile(file, "utf8"), /d1_databases/);
 });
+
+test("P-33 cue1946: bootstrap 不再往 KV 写盐 — 无环境盐时 configured=false 且不请求盐键接口", async () => {
+  const { fetchImpl, calls } = mockCf({});
+  const file = await tmpToml(renderWrangler({ project: "preferred-sub-generator", kvId: "kv1", d1Id: "d1-keep", d1Name: "speed-feedback" }));
+  const r = await bootstrap({ env: { CLOUDFLARE_ACCOUNT_ID: "acc", CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_NAMESPACE_ID: "kv1" }, fetchImpl, wranglerPath: file });
+  assert.equal(r.salt.configured, false);
+  assert.ok(!calls.some((c) => c.includes("SPEEDTEST_CLIENT_HASH_SALT")), `the KV salt endpoint must not be called: ${calls.join(",")}`);
+  assert.doesNotMatch(await fs.readFile(file, "utf8"), /SPEEDTEST_CLIENT_HASH_SALT|IP_HASH_SALT/);
+});
+
+test("P-33 cue1946: bootstrap 在 env 带 IP_HASH_SALT 时报告 configured=true（同样不写 KV 盐）", async () => {
+  const { fetchImpl, calls } = mockCf({});
+  const file = await tmpToml(renderWrangler({ project: "preferred-sub-generator", kvId: "kv1", d1Id: "d1-keep", d1Name: "speed-feedback" }));
+  const r = await bootstrap({
+    env: { CLOUDFLARE_ACCOUNT_ID: "acc", CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_NAMESPACE_ID: "kv1", IP_HASH_SALT: "deploy-salt-0123456789" },
+    fetchImpl,
+    wranglerPath: file,
+  });
+  assert.equal(r.salt.configured, true);
+  assert.ok(!calls.some((c) => c.includes("SPEEDTEST_CLIENT_HASH_SALT")));
+});
+
+test("P-33 cue2030: 仅已提交 wrangler.toml 的盐不计 configured、也不被生成文件带走", async () => {
+  const { fetchImpl, calls } = mockCf({});
+  const committedToml = renderWrangler({ project: "preferred-sub-generator", kvId: "kv1", d1Id: "d1-keep", d1Name: "speed-feedback" })
+    + '\n[vars]\nIP_HASH_SALT = "committed-salt-0123456789"\n';
+  const file = await tmpToml(committedToml);
+  const r = await bootstrap({ env: { CLOUDFLARE_ACCOUNT_ID: "acc", CLOUDFLARE_API_TOKEN: "t", CLOUDFLARE_NAMESPACE_ID: "kv1" }, fetchImpl, wranglerPath: file });
+  assert.equal(r.salt.configured, false, "toml-only salt must not be reported as ready");
+  const toml = await fs.readFile(file, "utf8");
+  assert.doesNotMatch(toml, /IP_HASH_SALT/, "generated deploy config must not silently drop-or-carry the toml salt");
+  assert.doesNotMatch(toml, /committed-salt-0123456789/);
+  assert.ok(!calls.some((c) => c.includes("SPEEDTEST_CLIENT_HASH_SALT")));
+});
