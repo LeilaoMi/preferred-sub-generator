@@ -500,14 +500,7 @@ test("P-12 cue2008/2211: token KV put failure keeps failure rows and marker; age
   restorePut();
   const blocked = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(blocked.status, 403, "the retained marker blocks even though this fake never landed the put — the handler cannot distinguish that from landed-but-response-lost");
-  expireIssuedMarkers(fake);
-  const aged = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(aged.status, 403, "61 minutes past issuance a single KV miss still does not unlock re-issuance (Cue 2211: KV has no 1-hour propagation bound)");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "aged retry wrote no token");
-  assert.equal(issuedCount(fake), 1, "marker neither deleted nor replaced by ageing + KV miss");
-  manualDeleteIssuedMarkers(fake);
-  const retry = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(retry.status, 200, "explicit manual recovery (operator deletes the sole marker row) is the only path back");
+  await assertAgedBlockedThenManualRetry(fake, env, kv);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful retry clears the failure rows");
   assert.equal(issuedCount(fake), 1, "successful retry leaves the issued marker");
@@ -983,6 +976,46 @@ function setupPostToken(token) {
   });
 }
 
+
+// Cue 2211 测试去重 helper：落字后响应丢失的 put 注入、首请求失败关闭断言、
+// stale 第二请求阻断断言三处场景共用，避免同形代码块在 Instinct 与 cue2211 两测重复。
+function breakKvPutAfterLanding(kv) {
+  const state = { attempts: 0 };
+  kv.put = async (key, value) => {
+    if (key !== KV_ADMIN_TOKEN_KEY) { kv._data.set(key, value); return; }
+    state.attempts += 1;
+    if (state.attempts === 1) { kv._data.set(key, value); throw new Error("response lost after landing"); }
+    throw new Error("kv put boom");
+  };
+  return state;
+}
+async function assertLandedPutFailsClosed(kv, fake, env, token) {
+  const first = await handleAdminSetupPost(setupPostToken(token), env);
+  assert.equal(first.status, 503, "all puts reported errors: fail closed, never 200");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex(token), "the first put actually landed before its response was lost");
+  assert.equal(issuedCount(fake), 1, "marker must NOT be reverted on uncertain put outcome: an error cannot prove the token never landed");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+}
+async function assertStaleSecondBlocked(fake, kv, staleKv, envStale, firstToken, secondToken) {
+  const second = await handleAdminSetupPost(setupPostToken(secondToken), envStale);
+  assert.equal(second.status, 403, "the retained marker blocks re-issuance across instances despite the stale KV miss");
+  assert.equal(staleKv._data.has(KV_ADMIN_TOKEN_KEY), false, "second request never writes a token");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex(firstToken), "first token stands, never overwritten");
+  assert.equal(issuedCount(fake), 1, "exactly one issuance ever");
+}
+// 超龄标记仍挡 + 显式人工删标记后同码重试成功：cue2008/2109 三测与中断测共用同一轨迹。
+async function assertAgedBlockedThenManualRetry(fake, env, kv) {
+  expireIssuedMarkers(fake);
+  const aged = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(aged.status, 403, "aged marker still blocks on a KV miss alone (Cue 2211)");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "aged retry wrote no token");
+  assert.equal(issuedCount(fake), 1, "marker neither deleted nor replaced by ageing + KV miss");
+  manualDeleteIssuedMarkers(fake);
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "only explicit manual deletion of the marker row lets the same code re-issue");
+  return retry;
+}
+
 test("P-12 cue2109 blocker1: request paused at the marker insert, clock advances past claim TTL, B issues first — paused A cannot double-issue", async () => {
   resetRateLimit();
   const isoA = await import("../src/api/admin-setup.js?all=d1-2109-a");
@@ -1073,14 +1106,7 @@ test("P-12 cue2109/2211 blocker2a: marker insert applied-then-threw + rereads fa
   const immediate = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(immediate.status, 403, "the marker still blocks re-issuance (stale-KV protection)");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  expireIssuedMarkers(fake);
-  const aged = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(aged.status, 403, "aged marker still blocks on a KV miss alone (Cue 2211)");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "aged retry wrote no token");
-  assert.equal(issuedCount(fake), 1, "marker neither deleted nor replaced by ageing + KV miss");
-  manualDeleteIssuedMarkers(fake);
-  const retry = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(retry.status, 200, "only explicit manual deletion of the marker row lets the same code re-issue");
+  await assertAgedBlockedThenManualRetry(fake, env, kv);
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
   assert.equal(issuedCount(fake), 1, "manual deletion plus retry leaves exactly one fresh marker");
 });
@@ -1102,14 +1128,7 @@ test("P-12 cue2109/2211 blocker2b: KV put ultimate failure + revert DELETE faili
   const immediate = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(immediate.status, 403, "the leftover marker blocks (KV-stale protection)");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  expireIssuedMarkers(fake);
-  const aged = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(aged.status, 403, "aged marker still blocks on a KV miss alone (Cue 2211)");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "aged retry wrote no token");
-  assert.equal(issuedCount(fake), 1, "marker neither deleted nor replaced by ageing + KV miss");
-  manualDeleteIssuedMarkers(fake);
-  const retry = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(retry.status, 200, "only explicit manual deletion of the marker row lets the same code re-issue");
+  await assertAgedBlockedThenManualRetry(fake, env, kv);
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
   assert.equal(issuedCount(fake), 1);
 });
@@ -1124,14 +1143,7 @@ test("P-12 cue2109/2211 interruption: a marker left by a worker that died before
   const blocked = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(blocked.status, 403, "a fresh issued marker blocks re-issuance even though KV is empty (stale-read protection)");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  expireIssuedMarkers(fake);
-  const aged = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(aged.status, 403, "aged interrupted marker still blocks on a single KV miss (Cue 2211)");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "aged retry wrote no token");
-  assert.equal(issuedCount(fake), 1, "marker neither deleted nor replaced by ageing + KV miss");
-  manualDeleteIssuedMarkers(fake);
-  const retry = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(retry.status, 200, "only explicit manual deletion of the marker row lets the interrupted issuance recover");
+  await assertAgedBlockedThenManualRetry(fake, env, kv);
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
   assert.equal(issuedCount(fake), 1);
 });
@@ -1202,30 +1214,13 @@ test("P-12 Instinct终审: KV put 落字后响应丢失且重试全报错，不�
   const kv = createMapKv();
   const fake = createSetupD1();
   const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  let tokenPutAttempts = 0;
-  kv.put = async (key, value) => {
-    if (key !== KV_ADMIN_TOKEN_KEY) { kv._data.set(key, value); return; }
-    tokenPutAttempts += 1;
-    if (tokenPutAttempts === 1) {
-      kv._data.set(key, value);
-      throw new Error("response lost after landing");
-    }
-    throw new Error("kv put boom");
-  };
-  const first = await handleAdminSetupPost(setupPostToken("first-token-instinct"), env);
-  assert.equal(first.status, 503, "all puts reported errors: fail closed, never 200");
-  assert.equal(tokenPutAttempts, 3, "same-token retries exhausted");
-  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-instinct"), "the first put actually landed before its response was lost");
-  assert.equal(issuedCount(fake), 1, "marker must NOT be reverted on uncertain put outcome: an error cannot prove the token never landed");
-  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+  const putState = breakKvPutAfterLanding(kv);
+  await assertLandedPutFailsClosed(kv, fake, env, "first-token-instinct");
+  assert.equal(putState.attempts, 3, "same-token retries exhausted");
   // 第二个正确请求落在 KV 还没传播到的 PoP（stale miss：读不到首 token），共用同一 D1。
   const staleKv = createMapKv();
   const envStale = { SUB_KV: staleKv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  const second = await handleAdminSetupPost(setupPostToken("second-token-instinct"), envStale);
-  assert.equal(second.status, 403, "the retained marker blocks re-issuance across instances despite the stale KV miss");
-  assert.equal(staleKv._data.has(KV_ADMIN_TOKEN_KEY), false, "second request never writes a token");
-  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-instinct"), "first token stands, never overwritten");
-  assert.equal(issuedCount(fake), 1, "exactly one issuance ever");
+  await assertStaleSecondBlocked(fake, kv, staleKv, envStale, "first-token-instinct", "second-token-instinct");
 });
 
 test("P-12 cue2211: put landed but response lost, 61 minutes later a stale-KV PoP must not re-issue by deleting the sole marker on a single KV miss", async () => {
@@ -1233,22 +1228,9 @@ test("P-12 cue2211: put landed but response lost, 61 minutes later a stale-KV Po
   const kv = createMapKv();
   const fake = createSetupD1();
   const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  let tokenPutAttempts = 0;
-  kv.put = async (key, value) => {
-    if (key !== KV_ADMIN_TOKEN_KEY) { kv._data.set(key, value); return; }
-    tokenPutAttempts += 1;
-    if (tokenPutAttempts === 1) {
-      kv._data.set(key, value);
-      throw new Error("response lost after landing");
-    }
-    throw new Error("kv put boom");
-  };
-  const first = await handleAdminSetupPost(setupPostToken("first-token-cue2211"), env);
-  assert.equal(first.status, 503, "all puts reported errors: fail closed, never 200");
-  assert.equal(tokenPutAttempts, 3, "same-token retries exhausted");
-  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-cue2211"), "the first put actually landed before its response was lost");
-  assert.equal(issuedCount(fake), 1, "marker retained on uncertain put outcome");
-  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+  const putState = breakKvPutAfterLanding(kv);
+  await assertLandedPutFailsClosed(kv, fake, env, "first-token-cue2211");
+  assert.equal(putState.attempts, 3, "same-token retries exhausted");
   expireIssuedMarkers(fake);
   const agedMarkerAt = fake._rows.filter((r) => r.at < -ISSUED_BASE)[0]?.at;
   assert.ok(Number.isFinite(agedMarkerAt), "marker aged to 61 minutes past issuance");
@@ -1256,10 +1238,6 @@ test("P-12 cue2211: put landed but response lost, 61 minutes later a stale-KV Po
   // 不得删掉唯一已发行标记重新发行（Cloudflare KV 跨位置传播没有 1 小时硬上限）。
   const staleKv = createMapKv();
   const envStale = { SUB_KV: staleKv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
-  const second = await handleAdminSetupPost(setupPostToken("second-token-cue2211"), envStale);
-  assert.equal(second.status, 403, "aged marker still blocks re-issuance on a single stale KV miss");
-  assert.equal(staleKv._data.has(KV_ADMIN_TOKEN_KEY), false, "second request never writes a token");
-  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-cue2211"), "first token stands, never overwritten");
-  assert.equal(issuedCount(fake), 1, "exactly one issuance ever");
+  await assertStaleSecondBlocked(fake, kv, staleKv, envStale, "first-token-cue2211", "second-token-cue2211");
   assert.equal(fake._rows.filter((r) => r.at < -ISSUED_BASE)[0]?.at, agedMarkerAt, "the sole marker was neither deleted nor replaced");
 });
