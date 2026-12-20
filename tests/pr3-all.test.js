@@ -338,3 +338,46 @@ test("M41-22 all: ip-feedback KV 写锁下两笔并发回传都保留（快照�
   assert.equal(list.length, 2);
   assert.deepEqual(list.map((e) => e.clientHash).sort(), ["all-ip-a", "all-ip-b"]);
 });
+
+test("Instinct终审 P-21: rank=off（白名单关）仍剔除输出端口判死节点，sample+rank=off 同；未实测节点仍照常输出", async () => {
+  const deadEntries = [
+    ["BEST_IPS", JSON.stringify([{ address: "5.5.5.5", port: 443, ports: [443, 8443], colo: "LAX", source: "pool" }])],
+    ...feedbackEntries([
+      fb("5.5.5.5", "LAX", { port: 443, ok: true, rtt: 50 }),
+      fb("5.5.5.5", "LAX", { port: 8443, ok: false, rtt: null }),
+    ]),
+  ];
+  const envExtra = { SUB_PREFERRED_PORTS: "8443,443", SUB_MIN_NODES: "1" };
+  const def = await handleSub(authReq("/sub?type=vless"), subEnv(deadEntries, envExtra));
+  assert.equal(def.status, 503, "对照：默认模式判死输出端口不输出");
+  assert.match(await def.text(), /NO_AVAILABLE_NODES/);
+  for (const path of ["/sub?type=vless&rank=off", "/sub?type=vless&mode=sample&rank=off&n=10"]) {
+    const res = await handleSub(authReq(path), subEnv(deadEntries, envExtra));
+    assert.equal(res.status, 503, `${path} 不得输出已判死的 8443`);
+    assert.match(await res.text(), /NO_AVAILABLE_NODES/, path);
+  }
+  // 对照：rank=off 只关排序——没有实测成绩的节点仍按池顺序输出，不会因为补查成绩变成必须实测 ok
+  const unmeasured = [
+    ["BEST_IPS", JSON.stringify([{ address: "5.5.5.9", port: 443, colo: "LAX", source: "pool" }])],
+    ...feedbackEntries([]),
+  ];
+  const dump = await handleSub(authReq("/sub?type=vless&rank=off"), subEnv(unmeasured, { SUB_MIN_NODES: "1" }));
+  assert.equal(dump.status, 200, "rank=off 对未实测节点保持原池输出语义");
+  assert.match(await dump.text(), /5\.5\.5\.9/);
+});
+
+test("Instinct终审 P-22: colo=LAX&ip6=1 不得把无机房信息的 IPv6 加回订阅；不带 colo 时照常追加", async () => {
+  const entries = [
+    ["BEST_IPS", JSON.stringify([{ address: "6.6.6.6", port: 443, colo: "LAX", source: "pool" }])],
+    ["BEST_IPS_V6", JSON.stringify([{ address: "2606:4700::6810:85e5", port: 443, colo: "", source: "v6-src", name: "v6node" }])],
+    ...feedbackEntries([fb("6.6.6.6", "LAX")]),
+  ];
+  const res = await handleSub(authReq("/sub?type=vless&colo=LAX&ip6=1"), subEnv(entries, { SUB_MIN_NODES: "1" }));
+  assert.equal(res.status, 200);
+  const body = await res.text();
+  assert.match(body, /6\.6\.6\.6/, "机房匹配的 IPv4 照常输出");
+  assert.doesNotMatch(body, /2606:4700::6810:85e5/, "无机房信息的 IPv6 不得绕过显式 colo 筛选");
+  const res2 = await handleSub(authReq("/sub?type=vless&ip6=1"), subEnv(entries, { SUB_MIN_NODES: "1" }));
+  assert.equal(res2.status, 200);
+  assert.match(await res2.text(), /2606:4700::6810:85e5/, "未请求 colo 时 ip6=1 仍照常追加");
+});

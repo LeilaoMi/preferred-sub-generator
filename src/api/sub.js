@@ -369,11 +369,13 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       }
     }
   }
-  if (rankOff && landing && !scores) {
-    // P-22 补单：/sub?rank=off 在白名单开启时需要成绩来证明落地，只加载成绩、不并待验证池/快照兜底
+  if (rankOff && !scores) {
+    // P-22 补单 + Instinct终审：rank=off 只关排序、不豁免成绩读取——白名单开启时靠成绩证明落地，
+    // 白名单关闭时靠成绩剔除输出端口判死节点（否则 rank=off 能输出默认路径已判死的节点）。
+    // 只加载成绩、不并待验证池/快照兜底，rank=off 的原池顺序语义不变。
     try {
       ({ scores } = await loadIpScores(env, { days: env.SUB_VERIFIED_DAYS || 3, isp }));
-      scores = applyLandingToScores(scores, landing);
+      if (landing) scores = applyLandingToScores(scores, landing);
     } catch (error) {
       console.log(`loadIpScores failed: ${error?.message || error}`);
       scores = null;
@@ -417,7 +419,9 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
         return isMeasuredOk(score, dropMs) || (isPinnedNode(node) && score?.unreachable !== true);
       }).slice(0, limit);
     } else {
-      nodes = colosFiltered.slice(0, limit);
+      // Instinct终审：白名单关时 rank=off 仍须剔除输出端口已判死节点（只关排序、不豁免判死剔除，
+      // 与默认/抽样同口径）；未实测/无成绩节点照常按池顺序输出。成绩加载失败时无从判死，保持原输出。
+      nodes = colosFiltered.filter((node) => scoreForNode(scores, node)?.unreachable !== true).slice(0, limit);
     }
   } else {
     // 默认（含 edgetunnel 探测）：固定输出 国内实测 ok > 手动置顶 > 过审池补齐，每次结果一致
@@ -428,7 +432,12 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   if (!edgeProbe && url.searchParams.get("ip6") === "1") {
     const v6Nodes = await readBestIpsV6(env.SUB_KV);
     // P-22: 落地白名单开启时 ip6 追加只收能证明落地的节点（带 colo 且在白名单内）；当前 v6 池条目没有 colo，就一个都不追加，也绝不拿 v6 把已空的结果「救」成 200
-    const v6Candidates = landing ? v6Nodes.filter((node) => isAllowedLanding(node.colo || node.userColo, landing)) : v6Nodes;
+    let v6Candidates = landing ? v6Nodes.filter((node) => isAllowedLanding(node.colo || node.userColo, landing)) : v6Nodes;
+    // Instinct终审：显式 colo 是输出约束，ip6 追加同样只收机房命中请求筛选的节点；v6 池条目无机房信息时一个都不追加（不拿无证明节点把筛选绕过去）
+    if (requestedColos.length > 0) {
+      const wanted = new Set(colos.map((c) => String(c).trim().toUpperCase()));
+      v6Candidates = v6Candidates.filter((node) => [node.colo, node.userColo].some((c) => c && wanted.has(String(c).trim().toUpperCase())));
+    }
     // P-38: ip6 追加同样过 TLS 端口过滤，非 TLS 端口的 v6 节点进不了 TLS 订阅，不混进来
     nodes = [...nodes, ...dropTlsPortMismatch(v6Candidates.map((node) => withPreferredPort({ ...node, name: `[IPv6] ${node.name || node.address}` }, portOrder)), template)];
   }
