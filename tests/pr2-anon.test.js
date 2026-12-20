@@ -28,6 +28,13 @@ function createMapKv(seed = {}) {
     async get(key) { return data.has(key) ? data.get(key) : null; },
     async put(key, value) { data.set(key, value); },
     async delete(key) { data.delete(key); },
+    async list({ prefix = "", limit = 1000, cursor } = {}) {
+      const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const slice = names.slice(start, start + limit);
+      const next = start + slice.length;
+      return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
+    },
   };
 }
 
@@ -55,8 +62,10 @@ function createFakeD1(seedRows = []) {
           async run() {
             calls.push({ sql, args });
             if (sql.startsWith("INSERT INTO speed_feedback")) {
+              const maxRows = args[6];
+              if (Number.isInteger(maxRows) && rows.length >= maxRows) return { success: true, meta: { changes: 0 } };
               rows.push({ id: ++seq, created_at: args[0], colo: args[1], ip_country: args[2], isp: args[3], speed_mbps: args[4], client_hash: args[5] });
-              return { success: true };
+              return { success: true, meta: { changes: 1 } };
             }
             if (sql.startsWith("DELETE FROM speed_feedback WHERE created_at <")) {
               for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -110,6 +119,7 @@ test("P-12: wrong setup codes lock the setup window in KV (cross-isolate), corre
   state.blockedUntil = Date.now() - 1000;
   state.windowStart = Date.now() - 16 * 60 * 1000;
   kv._data.set("SETUP_ATTEMPTS", JSON.stringify(state));
+  for (const key of [...kv._data.keys()]) if (key.startsWith("SETUP_ATTEMPT_LOG/")) kv._data.delete(key);
   const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(ok.status, 200);
   assert.match(kv._data.get(KV_ADMIN_TOKEN_KEY), /^[0-9a-f]{64}$/);

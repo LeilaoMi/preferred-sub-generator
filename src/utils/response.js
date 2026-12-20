@@ -65,13 +65,17 @@ export function unauthorizedResponse() {
 // P-09 复审：仅回 Cache-Control 头不能证明边缘真的缓存。仓库内可证实的路径是 Cache API 的显式 match/put
 //（与 edgetunnel 旁路同一机制，Cloudflare Cache API 按数据中心存储并按 Cache-Control 的 max-age 过期）。
 // 下面三个小工具只给「公开模式（auth.public）」响应使用：带有效 token 的响应不进缓存；
-// 缓存键用剔除凭据参数（t/token）后的查询参数（排序后）+ 调用方附加项（推断格式、cf colo 等），
+// 缓存键用剔除凭据参数（t/token）后的查询参数（按参数名稳定排序，重复参数顺序保留）+ 调用方附加项（推断格式、cf colo 等），
 // 避免不同格式/不同机房请求共享同一份正文。Vary: User-Agent 再给任何一层共享缓存兜底。
 export function publicCacheKey(request, { stripParams = ["t", "token"], extras = {} } = {}) {
   const url = new URL(request.url);
+  // 只按参数名稳定排序，重复参数的相对顺序原样保留：处理器用 searchParams.get() 取第一个值，
+  // ?n=1&n=2 与 ?n=2&n=1 语义不同，绝不能排序到同一个缓存键（复审 P-09）；不同名参数调序仍归一。
   const entries = [...url.searchParams.entries()]
     .filter(([name]) => !stripParams.includes(name))
-    .sort(([aName, aValue], [bName, bValue]) => (aName < bName ? -1 : aName > bName ? 1 : aValue < bValue ? -1 : aValue > bValue ? 1 : 0));
+    .map(([name, value], index) => ({ name, value, index }))
+    .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.index - b.index))
+    .map(({ name, value }) => [name, value]);
   const params = new URLSearchParams(entries);
   for (const [name, value] of Object.entries(extras || {})) {
     if (value !== undefined && value !== null && String(value) !== "") params.append(name, String(value));

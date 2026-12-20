@@ -34,6 +34,13 @@ function createMapKv(seed = {}, hooks = {}) {
       data.set(key, value);
     },
     async delete(key) { data.delete(key); },
+    async list({ prefix = "", limit = 1000, cursor } = {}) {
+      const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
+      const start = cursor ? Number(cursor) : 0;
+      const slice = names.slice(start, start + limit);
+      const next = start + slice.length;
+      return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
+    },
   };
 }
 

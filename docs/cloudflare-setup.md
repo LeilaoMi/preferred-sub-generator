@@ -37,7 +37,7 @@
 | `SUB_TOKEN` | 管理 token |
 | `SUB_READ_TOKEN` | 只读 token |
 | `SUB_PUBLIC` | 设 `0` 关闭匿名订阅；以仓库变量 `vars.SUB_PUBLIC` 为持久来源，部署时 bootstrap 写进运行时配置的 `[vars]` 并随部署生效，Pages 仪表盘变量仅作同值镜像 |
-| `SETUP_CODE` | 开启 `/setup.html` 网页设置管理 token（至少 8 位，建议 16 位以上；错 5 次锁 15 分钟，计数存在 KV（读/写异常时设置请求直接回 503 拒绝）） |
+| `SETUP_CODE` | 开启 `/setup.html` 网页设置管理 token（至少 8 位，建议 16 位以上；错 5 次锁 15 分钟，计数存在 KV 单键并附追加式尝试日志（状态损坏/缺字段或读/写/列表异常时设置请求直接回 503 拒绝）） |
 
 注意：
 

@@ -15,6 +15,14 @@ function createEnv(extra = {}) {
     SUB_KV: {
       async get(key) { return data.has(key) ? data.get(key) : null; },
       async put(key, value) { data.set(key, value); },
+      async delete(key) { data.delete(key); },
+      async list({ prefix = "", limit = 1000, cursor } = {}) {
+        const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = cursor ? Number(cursor) : 0;
+        const slice = names.slice(start, start + limit);
+        const next = start + slice.length;
+        return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
+      },
     },
     _data: data,
     SETUP_CODE: "setup-code-123",

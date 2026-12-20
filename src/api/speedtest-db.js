@@ -106,8 +106,9 @@ async function resolveSaltViaKv(env) {
   return generated;
 }
 
-// P-33 复审：并发首调共享同一次解析（同 isolate 内只生成一把盐）；KV 故障期间新 isolate 的盐仍可能不同，
-// 要跨 isolate 硬一致请直接配置 IP_HASH_SALT 环境变量。
+// P-33 复审：并发首调共享同一次解析（同 isolate 内只生成一把盐）。边界：未配置 IP_HASH_SALT/SUB_TOKEN
+// 且 KV 不可用时，各 isolate 的随机盐可能不同——这只影响同一访客哈希在 isolate 间的分组一致性，每把盐本身
+// 都是不可预测的随机值，不降低抗穷举性；要跨 isolate 硬一致请直接配置 IP_HASH_SALT 环境变量。
 export async function resolveHashSalt(env = {}) {
   const configured = hashSalt(env);
   if (configured) return configured;
@@ -141,14 +142,21 @@ export function isD1(env) {
 export async function insertFeedback(env, entry) {
   if (isD1(env)) {
     await ensureD1Schema(env.SPEED_DB);
-    // P-11 复审：先清理后插入。清理只保留上限减一的行，本次插入后必然不超过上限；
-    // 清理失败直接向上抛错、本次一条都不落库，不再吞异常后报假成功。调用方据此回 503。
-    await pruneSpeedFeedback(env.SPEED_DB, entry.at, SPEED_FEEDBACK_MAX_ROWS - 1);
-    await env.SPEED_DB
-      .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) VALUES (?, ?, ?, ?, ?, ?)")
-      .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null)
-      .run();
-    return "d1";
+    // P-11 二轮复审：prune 与 INSERT 是两条非事务语句，并发请求可能同时 prune 到上限减一后各插入一行，突破上限。
+    // 改为单语句原子守卫：INSERT ... SELECT ... WHERE (SELECT COUNT(*) ...) < 上限，单条语句在 D1/SQLite 中
+    // 原子执行，两个并发插入的效果等价于串行，先到者落行、后到者必然看到已满而 changes=0。prune 只负责腾位；
+    // 若被守卫挡下（刚被并发插入占满），重新 prune 腾位再试，每次重试多腾一行（并发写者越多、空位越多，
+    // 数轮内必有空位），最多 8 次，仍失败向上抛错由调用方回 503。
+    // 清理失败同样向上抛、本次不落库，不再吞异常报假成功。
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      await pruneSpeedFeedback(env.SPEED_DB, entry.at, SPEED_FEEDBACK_MAX_ROWS - 1 - attempt);
+      const result = await env.SPEED_DB
+        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM speed_feedback) < ?")
+        .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null, SPEED_FEEDBACK_MAX_ROWS)
+        .run();
+      if (result?.meta?.changes !== 0) return "d1";
+    }
+    throw new Error("speed feedback storage is at capacity");
   }
 
   const existing = await env.SUB_KV.get(FEEDBACK_KEY);

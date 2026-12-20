@@ -25,6 +25,8 @@ function createD1Env() {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO speed_feedback")) {
+              const maxRows = args[6];
+              if (Number.isInteger(maxRows) && rows.length >= maxRows) return { success: true, meta: { changes: 0 } };
               rows.push({
                 id: ++seq,
                 created_at: args[0],
@@ -34,7 +36,7 @@ function createD1Env() {
                 speed_mbps: args[4],
                 client_hash: args[5],
               });
-              return { success: true };
+              return { success: true, meta: { changes: 1 } };
             }
             if (sql.startsWith("DELETE FROM speed_feedback WHERE created_at <")) {
               const cutoff = args[0];
