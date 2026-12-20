@@ -488,9 +488,13 @@ test("P-12 cue2008: token KV put failure restores failure rows from the pre-clea
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   assert.equal(deleteState.attempts, 0, "no rollback delete is needed on the token-put failure path");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows were never cleared before the put, so they survive a token-put failure intact (no snapshot restore)");
+  assert.equal(issuedCount(fake), 1, "uncertain put outcome retains the marker (Instinct终审)");
   restorePut();
+  const blocked = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(blocked.status, 403, "inside the grace the retained marker blocks even though this fake never landed the put — the handler cannot distinguish that from landed-but-response-lost");
+  expireIssuedMarkers(fake);
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
+  assert.equal(retry.status, 200, "past the grace with no KV token, the same correct code recovers");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful retry clears the failure rows");
   assert.equal(issuedCount(fake), 1, "successful retry leaves the issued marker");
@@ -771,7 +775,7 @@ test("P-12 cue2054 blocker3: KV put failure with restore-style INSERTs blocked l
   assert.equal(deleteState.attempts, 0, "no rollback delete exists on this path");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 4, "the 4 failure rows survive intact (never cleared before the put)");
-  assert.equal(issuedCount(fake), 0, "marker reverted after the put failure");
+  assert.equal(issuedCount(fake), 1, "marker retained after uncertain put failure (Instinct终审: revert would drop the only cross-instance issuance proof)");
   assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released after the put failure");
   valuesState.restore();
   restorePut();
@@ -1163,4 +1167,35 @@ test("P-12 cue2127 blocker2: paused A alone past claim TTL at actual marker exec
   assert.equal(retry.status, 200, "the same setup code can claim afresh and issue once the paused request has failed closed");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
   assert.equal(issuedCount(fake), 1);
+});
+
+test("P-12 Instinct终审: KV put 落字后响应丢失且重试全报错，不得撤标记；stale-KV 第二正确请求不得覆盖首 token", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  let tokenPutAttempts = 0;
+  kv.put = async (key, value) => {
+    if (key !== KV_ADMIN_TOKEN_KEY) { kv._data.set(key, value); return; }
+    tokenPutAttempts += 1;
+    if (tokenPutAttempts === 1) {
+      kv._data.set(key, value);
+      throw new Error("response lost after landing");
+    }
+    throw new Error("kv put boom");
+  };
+  const first = await handleAdminSetupPost(setupPostToken("first-token-instinct"), env);
+  assert.equal(first.status, 503, "all puts reported errors: fail closed, never 200");
+  assert.equal(tokenPutAttempts, 3, "same-token retries exhausted");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-instinct"), "the first put actually landed before its response was lost");
+  assert.equal(issuedCount(fake), 1, "marker must NOT be reverted on uncertain put outcome: an error cannot prove the token never landed");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+  // 第二个正确请求落在 KV 还没传播到的 PoP（stale miss：读不到首 token），共用同一 D1。
+  const staleKv = createMapKv();
+  const envStale = { SUB_KV: staleKv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const second = await handleAdminSetupPost(setupPostToken("second-token-instinct"), envStale);
+  assert.equal(second.status, 403, "the retained marker blocks re-issuance across instances despite the stale KV miss");
+  assert.equal(staleKv._data.has(KV_ADMIN_TOKEN_KEY), false, "second request never writes a token");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("first-token-instinct"), "first token stands, never overwritten");
+  assert.equal(issuedCount(fake), 1, "exactly one issuance ever");
 });

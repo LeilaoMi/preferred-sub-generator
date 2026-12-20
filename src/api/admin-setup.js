@@ -426,8 +426,8 @@ export async function handleAdminSetupPost(request, env) {
     // 顺序：claim → 删除超宽限旧标记（恢复路径，只可能在入口已确认 KV 无 token 时执行到）→
     // 条件已发行标记落库（线性化点）→ 写 token → 成功后删 claim 行并清理失败行。标记确认前
     // 绝不写 KV token、失败行也还没删：标记落不进时 token 从未存在（无写后回滚删除路径）；
-    // 写 token 失败时失败行原样保留、撤标记即可同码重试（无快照恢复插入）。撤标记再失败时
-    // 标记带 claim 时刻，超宽限后恢复路径补删，不再是无 token 永久锁（Cue 2109）。
+    // 写 token 失败时失败行原样保留（无快照恢复插入）；但结果不明时不撤标记（Instinct终审）。
+    // 标记带 claim 时刻，真未落字时超宽限后恢复路径补删，不再是无 token 永久锁（Cue 2109）。
     await d1DeleteExpiredIssuedMarkers(env, Date.now());
     const marker = await d1PersistIssuedMarker(env, claim.claimAt);
     const issuedMarkerAt = marker.encodedIssuedAt;
@@ -474,7 +474,10 @@ export async function handleAdminSetupPost(request, env) {
       throw setupAttemptsUnavailable(new Error("setup issuance marker unavailable"));
     }
     // 写 token（同值重试至多 3 次：第一次实际生效但响应丢失时，重试仍是同一 token 的同一
-    // 哈希，幂等）。终极失败：撤标记、释放 claim，失败行从未被删所以计数不丢，回 503 同码可重试。
+    // 哈希，幂等）。终极失败（Instinct终审）：不撤标记、只释放 claim 回 503——报错证明不了
+    // KV 没落字（第一次 put 可能已生效只是响应丢失），撤标记会丢掉唯一的跨实例发行凭据，
+    // 另一 PoP 在 KV 传播窗口内 stale miss 时可再发行覆盖。标记留守时真落字被正确挡住再发行；
+    // 真没落字时超恢复宽限且 KV 无 token 后恢复路径条件删除旧标记，同码可重新发行。失败行从未被删，计数不丢。
     const tokenHash = await sha256Hex(token);
     let putOk = false;
     let putError;
@@ -488,7 +491,6 @@ export async function handleAdminSetupPost(request, env) {
       }
     }
     if (!putOk) {
-      await d1RevertIssuedMarkerBestEffort(env, issuedMarkerAt);
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
       throw setupAttemptsUnavailable(putError);
     }
