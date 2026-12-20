@@ -59,7 +59,7 @@
 
 | 字段 | 说明 |
 |---|---|
-| `updatedAt` `ageSeconds` `status` | 最近一次 Update 的时间与语义状态：`ok` / `stale`（超 12 小时）/ `unhealthy`（超 24 小时）/ `fallback` / `error` / `missing`（`STATUS` 缺失或不可解析，同时 `missing: true`、`stale: true`） |
+| `updatedAt` `ageSeconds` `status` | 最近一次 Update 的时间与语义状态：`ok` / `stale`（超 12 小时）/ `unhealthy`（超 24 小时）/ `fallback` / `error` / `missing`（`STATUS` 缺失或不可解析，同时 `missing: true`、`stale: true`；空池 `available=0` 报 `error`，不论时间戳新鲜与否） |
 | `available` `newAvailable` `checked` `sourceCount` | 候选池规模、本轮新扫描可用数、初筛通过数、源数量 |
 | `fallbackActive` `lastError` | 本轮过审节点少于 20 时保留上次结果（未过审手动条目不计入这 20 个；回退轮不刷新 `updatedAt`、不新建版本键、不追加趋势，`STATUS.verifiedAvailable` 为过审数；旧成功时间戳不可解析时 `updatedAt` 留空并报 `missing`，无有效旧版本索引时不造新版本键、版本索引为空） |
 | `speedtestLocation` `averageLatency` `averageSpeed` | 美国初筛视角的数据，仅供参考，不参与排序 |
