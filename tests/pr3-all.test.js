@@ -381,3 +381,26 @@ test("Instinct终审 P-22: colo=LAX&ip6=1 不得把无机房信息的 IPv6 加�
   assert.equal(res2.status, 200);
   assert.match(await res2.text(), /2606:4700::6810:85e5/, "未请求 colo 时 ip6=1 仍照常追加");
 });
+
+test("final7 P-21: rank=off 不得丢探测默认运营商（默认 CT，8443 CT 死/CU 活）", async () => {
+  const entries = [
+    ["CN_PROBE_STATE", JSON.stringify({ defaultIsp: "ct" })],
+    ["BEST_IPS", JSON.stringify([{ address: "5.5.5.5", port: 443, ports: [443, 8443], colo: "LAX", source: "pool" }])],
+    ...feedbackEntries([
+      fb("5.5.5.5", "LAX", { port: 443, ok: true, rtt: 50 }),
+      fb("5.5.5.5", "LAX", { port: 8443, ok: false, rtt: null }),
+      fb("5.5.5.5", "LAX", { port: 8443, ok: true, rtt: 50, region: "CN-CU" }),
+    ]),
+  ];
+  const extra = { SUB_PREFERRED_PORTS: "8443,443", SUB_MIN_NODES: "1" };
+  const def = await handleSub(authReq("/sub?type=vless"), subEnv(entries, extra));
+  assert.equal(def.status, 503, "对照：默认 CT 路线下 8443 已判死，默认请求 503");
+  for (const path of ["/sub?type=vless&rank=off", "/sub?type=vless&mode=sample&rank=off&n=10", "/sub?type=vless&rank=off&isp=ct"]) {
+    const res = await handleSub(authReq(path), subEnv(entries, extra));
+    assert.equal(res.status, 503, `${path} 不得输出默认运营商已判死的 8443`);
+    assert.match(await res.text(), /NO_AVAILABLE_NODES/, path);
+  }
+  const cu = await handleSub(authReq("/sub?type=vless&rank=off&isp=cu"), subEnv(entries, extra));
+  assert.equal(cu.status, 200, "显式 CU 路线下 8443 实测可用，rank=off 仍可输出");
+  assert.match(await cu.text(), /5\.5\.5\.5/);
+});

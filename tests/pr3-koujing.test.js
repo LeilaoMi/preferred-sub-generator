@@ -276,6 +276,33 @@ test("P-26 handleBest returns 400 for invalid version and reads a full-key versi
   assert.equal(body.nodes[0].address, "1.1.1.3");
 });
 
+test("final7 P-26: 不存在日期不是历史版本（2/31、非闰 2/29、4/31 拒，闰 2/29 正常）", async () => {
+  for (const bad of ["20260231T000000Z", "20260229T000000Z", "20260431T000000Z"]) {
+    assert.equal(normalizeVersionKey(bad), null, bad);
+    assert.equal(normalizeVersionKey(`BEST_IPS_${bad}`), null, bad);
+    assert.equal(shortVersionFromKey(`BEST_IPS_${bad}`), null, bad);
+    await assert.rejects(readBestIpsVersion(mapKv(), bad), (err) => err.code === "INVALID_VERSION");
+  }
+  assert.equal(normalizeVersionKey("20240229T000000Z"), "BEST_IPS_20240229T000000Z", "闰年 2/29 是真实日期");
+  const env = subEnv([
+    ["BEST_IPS", JSON.stringify([{ address: "1.1.1.9", port: 443, colo: "LAX" }])],
+    ["BEST_IPS_20260231T000000Z", JSON.stringify([{ address: "1.1.1.31", port: 443, colo: "LAX" }])],
+    ["BEST_IPS_20240229T000000Z", JSON.stringify([{ address: "1.1.1.29", port: 443, colo: "LAX" }])],
+  ]);
+  for (const bad of ["20260231T000000Z", "20260229T000000Z"]) {
+    const res = await handleBest(authReq(`/best?version=${bad}`), env);
+    assert.equal(res.status, 400, bad);
+    assert.match(await res.text(), /INVALID_VERSION/, bad);
+  }
+  const leap = await handleBest(authReq("/best?version=20240229T000000Z"), env);
+  assert.equal(leap.status, 200, "闰年 2/29 对照正常");
+  assert.equal((await leap.json()).nodes[0].address, "1.1.1.29");
+  const kv = mapKv([["BEST_IPS_VERSION_INDEX", JSON.stringify([
+    "BEST_IPS_20260231T000000Z", "BEST_IPS_20260229T000000Z", "BEST_IPS_20240229T000000Z", "BEST_IPS_20260603T000000Z",
+  ])]]);
+  assert.deepEqual((await readBestIpVersions(kv)).map((v) => v.version), ["20240229T000000Z", "20260603T000000Z"], "/versions 同口径剔除不存在日期");
+});
+
 test("P-22 /sub colo zero-hit is explicit 503; colo hit still serves only matched nodes", async () => {
   const env = subEnv([
     ["BEST_IPS", JSON.stringify([

@@ -331,7 +331,9 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   // 落地白名单（SUB_LANDING）：落在白名单外的判死，没机房信息的不算实测 ok，也不拿未实测节点补位。
   // P-22 补单：rank=off 只关排序、不豁免白名单（/sub 是订阅输出面；/best?rank=off 拉全池供本机实测，不走这里）
   const landing = workerLanding(env, probeState);
-  const isp = ispParam === "all" ? null : normalizeIsp(ispParam) || ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP) || (rankOff ? null : normalizeIsp(probeState.defaultIsp));
+  // final7 P-21：rank=off 只关排序，不得同时丢掉探测状态里的默认运营商——判死剔除须与默认排名同一路线口径
+  // （显式 ?isp= / 子域名 / SUB_DEFAULT_ISP 仍优先，显式 isp=all 仍表示三网综合）。
+  const isp = ispParam === "all" ? null : normalizeIsp(ispParam) || ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP) || normalizeIsp(probeState.defaultIsp);
   if (!rankOff) {
     // 选节点只认最近 SUB_VERIFIED_DAYS 天（默认 3）的国内实测，太旧的实测不代表现在的线路
     try {

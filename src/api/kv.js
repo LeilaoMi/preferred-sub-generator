@@ -56,9 +56,15 @@ export async function readBestIpsV6(kv) {
 function isValidShortVersion(short) {
   const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(String(short || ""));
   if (!m) return false;
+  const year = Number(m[1]);
   const month = Number(m[2]); const day = Number(m[3]);
   const hour = Number(m[4]); const minute = Number(m[5]); const second = Number(m[6]);
-  return month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour <= 23 && minute <= 59 && second <= 59;
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  // final7 P-26：分量范围不够，必须是真实日历日期——2/31、非闰年 2/29、4/31 不是历史版本
+  // （与 update-kv.js 的 isValidVersionKey 同口径，闰年 2/29 可用）。
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day >= 1 && day <= daysInMonth[month - 1];
 }
 
 export function normalizeVersionKey(version) {
