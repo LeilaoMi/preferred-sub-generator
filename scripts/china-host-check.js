@@ -109,7 +109,7 @@ export function pickComboTargets(snapshot, topN) {
 export function hostAlertDecision({ summary, snapshot, previous, now = Date.now(), minVerified = 10, repeatHours = 24 }) {
   const blocked = summary.flatMap((item) => item.blockedIsps.map((isp) => `${item.host}@${isp}`)).sort();
   // 快照缺某个运营商列表按 0 个算：无快照/缺列表时也要告警，不能静默报恢复（P-03）
-  const low = SNAPSHOT_ISPS.filter((isp) => (Array.isArray(snapshot?.[isp]) ? snapshot[isp].length : 0) < minVerified).sort();
+  const low = SNAPSHOT_ISPS.filter((isp) => (Array.isArray(snapshot?.[isp]) ? snapshot[isp].length : 0) < minVerified).sort((a, b) => a.localeCompare(b));
   const signature = JSON.stringify({ blocked, low });
   const changed = signature !== previous?.signature;
   const lastSent = Date.parse(previous?.lastSentAt || "");
