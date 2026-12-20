@@ -13,29 +13,8 @@ import {
 import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
-import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, createMapKv } from "./helpers/fakes.js";
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-function createMapKv(seed = {}, hooks = {}) {
-  const data = new Map(Object.entries(seed));
-  return {
-    _data: data,
-    async get(key) {
-      if (hooks.getDelayMs) await sleep(hooks.getDelayMs);
-      if (hooks.getThrowKey === key) throw new Error("kv get boom");
-      if (hooks.throwAll) throw new Error("kv boom");
-      return data.has(key) ? data.get(key) : null;
-    },
-    async put(key, value) {
-      if (hooks.putThrowKey === key) throw new Error("kv put boom");
-      if (hooks.throwAll) throw new Error("kv boom");
-      data.set(key, value);
-    },
-    async delete(key) { data.delete(key); },
-    async list(options) { return listFakeKv(data, options); },
-  };
-}
 
 function createPruneFailD1(seedRows = [], { insertThrows = false } = {}) {
   const rows = [...seedRows];

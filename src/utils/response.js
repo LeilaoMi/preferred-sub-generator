@@ -28,34 +28,27 @@ export function textResponse(text, contentType = "text/plain; charset=utf-8") {
   });
 }
 
-export async function cachedTextResponse(text, contentType = "text/plain; charset=utf-8", extraHeaders = {}) {
+async function textResponseWithEtag(text, contentType, extraHeaders, cacheControl, vary) {
   const data = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", data);
   const etag = `"${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)}"`;
   return new Response(text, {
     headers: withSecurityHeaders({
       "Content-Type": contentType,
-      "Cache-Control": "public, max-age=600",
-      "Vary": "User-Agent",
+      "Cache-Control": cacheControl,
+      "Vary": vary,
       "ETag": etag,
       ...extraHeaders,
     }),
   });
 }
 
+export async function cachedTextResponse(text, contentType = "text/plain; charset=utf-8", extraHeaders = {}) {
+  return textResponseWithEtag(text, contentType, extraHeaders, "public, max-age=600", "User-Agent");
+}
+
 export async function privateTextResponse(text, contentType = "text/plain; charset=utf-8", extraHeaders = {}) {
-  const data = new TextEncoder().encode(text);
-  const digest = await crypto.subtle.digest("SHA-256", data);
-  const etag = `"${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)}"`;
-  return new Response(text, {
-    headers: withSecurityHeaders({
-      "Content-Type": contentType,
-      "Cache-Control": "private, no-store",
-      "Vary": "Authorization",
-      "ETag": etag,
-      ...extraHeaders,
-    }),
-  });
+  return textResponseWithEtag(text, contentType, extraHeaders, "private, no-store", "Authorization");
 }
 
 export function unauthorizedResponse() {

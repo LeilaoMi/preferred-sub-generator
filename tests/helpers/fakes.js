@@ -7,6 +7,40 @@ export function listFakeKv(data, { prefix = "", limit = 1000, cursor } = {}) {
   return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
 }
 
+export function createMapKv(seed = {}, hooks = {}) {
+  const data = new Map(Object.entries(seed));
+  const kv = {
+    _data: data,
+    puts: 0,
+    async get(key) {
+      if (hooks.getDelayMs) await new Promise((resolve) => setTimeout(resolve, hooks.getDelayMs));
+      if (hooks.getThrowKey === key) throw new Error("kv get boom");
+      if (hooks.throwAll) throw new Error("kv boom");
+      return data.has(key) ? data.get(key) : null;
+    },
+    async put(key, value) {
+      if (hooks.putThrowKey === key) throw new Error("kv put boom");
+      if (hooks.throwAll) throw new Error("kv boom");
+      kv.puts += 1;
+      data.set(key, value);
+    },
+    async delete(key) { data.delete(key); },
+    async list(options) {
+      if (hooks.staleList) return { keys: [], list_complete: true };
+      return listFakeKv(data, options);
+    },
+  };
+  return kv;
+}
+
+export function createUniqueIp(base = "198.51.170") {
+  let seq = 0;
+  return (prefix = base) => {
+    seq += 1;
+    return `${prefix}.${seq}`;
+  };
+}
+
 export function installFakeCaches() {
   const store = new Map();
   const original = globalThis.caches;

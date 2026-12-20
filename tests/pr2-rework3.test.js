@@ -6,27 +6,11 @@ import { KV_ADMIN_TOKEN_KEY, sha256Hex } from "../src/security/auth.js";
 import { resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
-import { createSetupD1, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, createMapKv, createUniqueIp } from "./helpers/fakes.js";
 
-function createMapKv(seed = {}, { staleList = false } = {}) {
-  const data = new Map(Object.entries(seed));
-  return {
-    _data: data,
-    async get(key) { return data.has(key) ? data.get(key) : null; },
-    async put(key, value) { data.set(key, value); },
-    async delete(key) { data.delete(key); },
-    async list(options) {
-      if (staleList) return { keys: [], list_complete: true };
-      return listFakeKv(data, options);
-    },
-  };
-}
 
-let ipSeq = 0;
-function uniqueIp() {
-  ipSeq += 1;
-  return `198.51.150.${ipSeq}`;
-}
+
+const uniqueIp = createUniqueIp("198.51.150");
 
 function setupPost(code, ip) {
   return new Request("https://example.com/api/admin-setup", {

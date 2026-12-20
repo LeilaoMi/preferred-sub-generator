@@ -6,18 +6,8 @@ import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
 import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
-import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, createMapKv } from "./helpers/fakes.js";
 
-function createMapKv(seed = {}) {
-  const data = new Map(Object.entries(seed));
-  return {
-    _data: data,
-    async get(key) { return data.has(key) ? data.get(key) : null; },
-    async put(key, value) { data.set(key, value); },
-    async delete(key) { data.delete(key); },
-    async list(options) { return listFakeKv(data, options); },
-  };
-}
 
 function setupPost(ip, setupCode, token = "this-is-a-long-test-token") {
   return new Request("https://example.com/api/admin-setup", {

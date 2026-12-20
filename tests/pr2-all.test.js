@@ -8,28 +8,14 @@ import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { handleVersions } from "../src/api/versions.js";
 import { PUBLIC_CACHE_PARAMS, SUB_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
-import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, createMapKv, createUniqueIp } from "./helpers/fakes.js";
 
 // PR2 all 单回归（Issue #7）：P-12 D1 原子计数、P-33 盐只读不铸、P-09 缓存键白名单、
 // P-11 插入守卫额度账、Pickle M40-05。全部用假 KV / 假 D1，不碰生产接口。
 
-function createMapKv(seed = {}) {
-  const data = new Map(Object.entries(seed));
-  return {
-    _data: data,
-    puts: 0,
-    async get(key) { return data.has(key) ? data.get(key) : null; },
-    async put(key, value) { this.puts += 1; data.set(key, value); },
-    async delete(key) { data.delete(key); },
-    async list(options) { return listFakeKv(data, options); },
-  };
-}
 
-let ipSeq = 0;
-function uniqueIp(base = "198.51.170") {
-  ipSeq += 1;
-  return `${base}.${ipSeq}`;
-}
+
+const uniqueIp = createUniqueIp("198.51.170");
 
 function setupPost(code, ip) {
   return new Request("https://example.com/api/admin-setup", {
