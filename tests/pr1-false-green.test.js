@@ -6,6 +6,7 @@ import { collectCandidatesWithHealth } from "../scripts/lib/candidates.js";
 import { runChinaProbe } from "../scripts/china-probe.js";
 import { hostAlertDecision, runHostCheck } from "../scripts/china-host-check.js";
 import { handleStatus } from "../src/api/status.js";
+import { SCRIPT_KV as KV, makeScriptKvFetch } from "./helpers/script-fakes.js";
 import { handleHealth } from "../src/api/health.js";
 
 // PR1 假绿簇回归（Issue #7）：P-01/02/03/04/05/06/07/16/37
@@ -177,25 +178,6 @@ test("P-01 复审: 回退且无有效旧版本索引时不造今日新版本键�
   }
 });
 
-const KV = { accountId: "a", namespaceId: "n", apiToken: "t" };
-
-function makeFetch(kvData, gp) {
-  return async (url, init = {}) => {
-    const u = String(url);
-    if (u.startsWith("https://api.cloudflare.com")) {
-      const key = decodeURIComponent(u.split("/values/")[1]);
-      if (init.method === "PUT") {
-        kvData.set(key, init.body);
-        return new Response("", { status: 200 });
-      }
-      return kvData.has(key)
-        ? new Response(kvData.get(key), { status: 200 })
-        : new Response("", { status: 404 });
-    }
-    if (u.includes("/limits")) return new Response("{}", { status: 500 });
-    return gp(u, init);
-  };
-}
 
 const TRACE = "fl=1\nh=example.com\ncolo=LAX\n";
 function finishedMeasurement() {
@@ -219,7 +201,7 @@ test("P-02/P-06: china-probe 整轮创建全失败判 failed，不推进游标/l
     ])],
     ["CN_PROBE_STATE", JSON.stringify({ cursor: 1, lastRunAt: oldLastRunAt, verified: { all: 1, CT: 1, CU: 1, CM: 1 } })],
   ]);
-  const fetchImpl = makeFetch(kvData, async () => new Response(JSON.stringify({ error: { message: "Forbidden" } }), { status: 403 }));
+  const fetchImpl = makeScriptKvFetch(kvData, async () => new Response(JSON.stringify({ error: { message: "Forbidden" } }), { status: 403 }));
   const result = await runChinaProbe({
     kv: KV,
     fetchImpl,
@@ -251,7 +233,7 @@ test("P-02: china-probe 部分成功后限流，整轮仍判 failed 且游标不
     ["CN_PROBE_STATE", JSON.stringify({ cursor: 2, lastRunAt: oldLastRunAt })],
   ]);
   let posts = 0;
-  const fetchImpl = makeFetch(kvData, async (url, init = {}) => {
+  const fetchImpl = makeScriptKvFetch(kvData, async (url, init = {}) => {
     if (init.method === "POST") {
       posts += 1;
       if (posts === 1) return new Response(JSON.stringify({ id: "m1", probesCount: 3 }), { status: 202 });
@@ -300,7 +282,7 @@ test("P-02 复审: 创建/等待成功但零条有效 entry（空 results / 全�
       ])],
       ["CN_PROBE_STATE", JSON.stringify({ cursor: 1, lastRunAt: oldLastRunAt })],
     ]);
-    const fetchImpl = makeFetch(kvData, async (url, init = {}) => {
+    const fetchImpl = makeScriptKvFetch(kvData, async (url, init = {}) => {
       if (init.method === "POST") return new Response(JSON.stringify({ id: "m1", probesCount: 3 }), { status: 202 });
       return new Response(JSON.stringify(scenario.measurement), { status: 200 });
     });
@@ -333,7 +315,7 @@ test("P-03: china-host 全失败时旧健康标 stale、checkedAt 不变、判 f
     ["CN_HOST_HEALTH", JSON.stringify(previousHealth)],
     ["CN_VERIFIED", JSON.stringify({ all: [{ address: "9.9.9.9", port: 443, rtt: 100 }], CT: [], CU: [], CM: [] })],
   ]);
-  const fetchImpl = makeFetch(kvData, async () => new Response(JSON.stringify({ error: { message: "Forbidden" } }), { status: 403 }));
+  const fetchImpl = makeScriptKvFetch(kvData, async () => new Response(JSON.stringify({ error: { message: "Forbidden" } }), { status: 403 }));
   const result = await runHostCheck({
     kv: KV,
     env: { CHECK_HOSTS: "1.my.cc" },
