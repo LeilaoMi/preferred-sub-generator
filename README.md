@@ -85,7 +85,7 @@ flowchart LR
 
 3. 在 Actions 页依次手动运行：**Deploy to Cloudflare Pages** → **Update Preferred Subscription** → **China Probe (Globalping)**。
 
-KV 命名空间、D1 数据库、Pages 项目都由 `scripts/cf-bootstrap.js` 自动查找或创建，不用改任何文件。部署地址在 Cloudflare 控制台的 Pages 项目页可以看到（默认项目名 `preferred-sub-generator`，可用 Actions 变量 `PAGES_PROJECT` 修改）。之后 push 到 `main` 先跑 CI，CI 在 main 上成功完成后才自动部署（也可用 Deploy 工作流的手动触发）。
+KV 命名空间、D1 数据库、Pages 项目都由 `scripts/cf-bootstrap.js` 自动查找或创建，不用改任何文件。部署地址在 Cloudflare 控制台的 Pages 项目页可以看到（默认项目名 `preferred-sub-generator`，可用 Actions 变量 `PAGES_PROJECT` 修改）。之后 push 到 `main` 会先跑全量测试，测试通过才自动部署（Deploy 工作流内 test job 先行、deploy job 门控；也可手动触发，同样先测 `main`）。
 
 > [!TIP]
 > 想让结果更贴近你的线路，再去 **Variables** 里填 `CHECK_HOSTS`、`VLESS_HOST` 和 `SUB_DEFAULT_ISP`，见 [配置](#配置)。
@@ -329,7 +329,7 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 | Update Preferred Subscription（`update.yml`） | 定时 + 手动 | 02:00、08:00、14:00、20:00 | 汇总候选源、美国初筛、建待验证反代池，写 KV |
 | China Probe (Globalping)（`china-probe.yml`） | 定时 + 手动 | 每小时的第 13 分触发，脚本按 100 分钟最小间隔跳过，实际约每 2 小时一轮 | 国内三网实测、合并手机实测、更新国内快照 |
 | China Host Check (Globalping)（`china-host.yml`） | 定时 + 手动 | 03:50、09:50、15:50、21:50 | 域名体检、IP × 域名组合测、告警 |
-| Deploy to Cloudflare Pages（`deploy-pages.yml`） | main 上 CI 成功后自动 + 手动（`workflow_dispatch`） | — | 锁定版本部署 `public/` 与 `functions/`；push 只触发 CI，不直接部署 |
+| Deploy to Cloudflare Pages（`deploy-pages.yml`） | push 到 `main`（先测试、通过才部署）+ 手动 | — | 锁定版本部署 `public/` 与 `functions/` |
 | CI（`ci.yml`） | 每次 push / PR | — | `npm test`、`preflight`、`validate:sources` |
 | Security（`security.yml`） | push 到 `main` / PR | — | gitleaks、semgrep、trivy、zizmor、依赖审查、Biome |
 

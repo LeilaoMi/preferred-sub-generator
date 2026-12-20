@@ -1,12 +1,11 @@
 name: Deploy to Cloudflare Pages
 
-# 发布口径（P-31）：push 到 main 只触发 CI；CI 在 main 上成功完成后本工作流才部署，
-# 不再 push 即发、也不等 CI。workflow_dispatch 保留为人工逃生口
-#（从任意分支触发也只部署 main，见下方 ref: main）。
+# 发布口径（P-31）：push 到 main 触发本工作流，先跑全量测试（test job），
+# 测试通过后 deploy job 才部署。不用 workflow_run 触发（zizmor/Sonar 对该
+# 触发标红）；workflow_dispatch 为人工逃生口，同样先测 main 再部署——
+# 两个 job 都显式 checkout ref: main，分支上手动触发也不会部署分支内容。
 on:
-  workflow_run:
-    workflows: ["CI"]
-    types: [completed]
+  push:
     branches: ["main"]
   workflow_dispatch:
 
@@ -18,8 +17,23 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: main
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - run: npm test
+      - run: npm run preflight
+      - run: npm run validate:sources
+
   deploy:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

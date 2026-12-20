@@ -376,11 +376,11 @@ test("P-38 ip6 append drops non-TLS ports; wrap width is floored", async () => {
 test("P-31/P-08 workflow guards: deploy waits for CI success with pinned wrangler, ci timeout, stale termux warning", () => {
   const read = (name) => fs.readFileSync(new URL(`../.github/workflows/${name}`, import.meta.url), "utf8");
   const deploy = read("deploy-pages.yml");
-  assert.match(deploy, /workflow_run:/);
-  assert.match(deploy, /conclusion == 'success'/);
+  assert.match(deploy, /^\s+push:\s*$/m);
+  assert.match(deploy, /needs:\s*test/);
+  assert.doesNotMatch(deploy, /workflow_run:/);
   assert.match(deploy, /wrangler@4\.176\.0 pages deploy/);
   assert.doesNotMatch(deploy, /wrangler@4 pages deploy/);
-  assert.doesNotMatch(deploy, /^\s+push:\s*$/m);
   assert.match(read("ci.yml"), /timeout-minutes:\s*15/);
   assert.match(read("update.yml"), /::warning::cf-termux-pick/);
 });

@@ -90,7 +90,7 @@ function groupsToBigInt(groups) {
   for (const group of groups) {
     // 填充的 "0" 组才允许空；真实组必须是 1-4 位纯十六进制（parseInt 会把 "1g" 读成 1，必须先查）
     if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
-    result = (result << 16n) | BigInt(parseInt(group, 16));
+    result = (result << 16n) | BigInt(Number.parseInt(group, 16));
   }
   return result;
 }
@@ -438,10 +438,11 @@ export const DEFAULT_SNAPSHOT_KEEP = 3;
 
 export function retainedLocalFiles(names, keepCount = DEFAULT_SNAPSHOT_KEEP) {
   const keep = Number.isFinite(Number(keepCount)) && Number(keepCount) > 0 ? Math.floor(Number(keepCount)) : DEFAULT_SNAPSHOT_KEEP;
-  const dated = names.filter((name) => /^\d{4}-\d{2}-\d{2}/.test(name)).sort().reverse();
+  const byName = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+  const dated = names.filter((name) => /^\d{4}-\d{2}-\d{2}/.test(name)).sort(byName).reverse();
   const undated = names.filter((name) => !/^\d{4}-\d{2}-\d{2}/.test(name));
-  const kept = [...dated.slice(0, keep), ...undated].sort();
-  return { kept, dropped: names.filter((name) => !kept.includes(name)).sort() };
+  const kept = [...dated.slice(0, keep), ...undated].sort(byName);
+  return { kept, dropped: names.filter((name) => !kept.includes(name)).sort(byName) };
 }
 
 async function readLocalSource(source) {
