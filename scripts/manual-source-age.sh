@@ -12,12 +12,12 @@ if ! printf '%s' "$FILE_TS" | grep -Eq '^-?[0-9]+$'; then
   exit 0
 fi
 AGE_SECONDS=$(( NOW_EPOCH - FILE_TS ))
-if [ "$AGE_SECONDS" -lt 0 ]; then
+if [[ "$AGE_SECONDS" -lt 0 ]]; then
   echo "::warning::cf-termux-pick best-ips.txt 最后更新时间在未来（时间戳异常），按无法确认新鲜度处理，跳过同步，沿用现有 manual.txt，请人工确认" >&2
   echo "SKIP_SYNC=1"
   exit 0
 fi
-if [ "$AGE_SECONDS" -gt "$MAX_AGE_SECONDS" ]; then
+if [[ "$AGE_SECONDS" -gt "$MAX_AGE_SECONDS" ]]; then
   AGE_DAYS=$(( AGE_SECONDS / 86400 ))
   echo "::warning::cf-termux-pick best-ips.txt 已 ${AGE_DAYS} 天没有更新（阈值 14 天），跳过同步，沿用现有 manual.txt，请确认该仓库是否已停更" >&2
   echo "SKIP_SYNC=1"
