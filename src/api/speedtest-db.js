@@ -3,6 +3,10 @@ const KV_MAX_ENTRIES = 500;
 const DEFAULT_LIMIT = 100;
 const DEFAULT_DAYS = 14;
 const MAX_DAYS = 90;
+// P-11: D1 保留清理。loadFeedback 最多读 90 天，所以保留窗口与可读窗口对齐（90 天）再加行数上限，
+// 避免匿名回测把表写无限大、吃满 D1 免费额度。每次插入后顺带清理（无待删行时 DELETE 不改数据）。
+export const SPEED_FEEDBACK_RETENTION_DAYS = 90;
+export const SPEED_FEEDBACK_MAX_ROWS = 5000;
 
 const D1_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS speed_feedback (
@@ -38,9 +42,64 @@ export function clampOptions({ days, limit } = {}) {
 }
 
 // 加盐：IPv4 只有 43 亿个，不加盐的 SHA-256 前缀可以穷举反查出访客 IP。
-// 盐取 IP_HASH_SALT，没配就用已有的 SUB_TOKEN（部署者私有、别人拿不到），都没有时退回不加盐。
+// 盐取 IP_HASH_SALT，没配就用已有的 SUB_TOKEN（部署者私有、别人拿不到）；
+// 两者都没有时由 resolveHashSalt 生成一把随机盐存进 KV（P-33），不再裸奔。
 export function hashSalt(env = {}) {
   return String(env?.IP_HASH_SALT || env?.SUB_TOKEN || "");
+}
+
+export const KV_HASH_SALT_KEY = "SPEEDTEST_CLIENT_HASH_SALT";
+let isolateSalt = "";
+let unsaltedWarned = false;
+
+export function resetHashSaltCache() {
+  isolateSalt = "";
+  unsaltedWarned = false;
+}
+
+// P-33: IP_HASH_SALT 与 SUB_TOKEN 都没配时不再用空盐。
+// 优先读 KV 里已存的随机盐；没有就生成一把（部署者可再把 KV 里的值抄成正式的 IP_HASH_SALT 环境变量）。
+// 并发首写时不同 isolate 可能生成不同盐，以最后写入 KV 的为准，其余 isolate 本地缓存的盐只影响哈希分组细节，不影响保密性。
+export async function resolveHashSalt(env = {}) {
+  const configured = hashSalt(env);
+  if (configured) return configured;
+  if (isolateSalt) return isolateSalt;
+  try {
+    const stored = await env?.SUB_KV?.get(KV_HASH_SALT_KEY);
+    if (typeof stored === "string" && stored.length >= 16) {
+      isolateSalt = stored;
+      return stored;
+    }
+  } catch {
+    // KV 读不到时用本次生成的本地盐
+  }
+  const generated = typeof crypto?.randomUUID === "function"
+    ? crypto.randomUUID()
+    : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  if (!generated) {
+    if (!unsaltedWarned) {
+      unsaltedWarned = true;
+      console.warn("IP_HASH_SALT/SUB_TOKEN 未配置且无法生成随机盐，测速回传的客户端 IP 哈希将未加盐；请设置 IP_HASH_SALT 环境变量");
+    }
+    return "";
+  }
+  isolateSalt = generated;
+  try {
+    await env?.SUB_KV?.put(KV_HASH_SALT_KEY, generated);
+  } catch {
+    // KV 写失败时仍用本地随机盐，至少本 isolate 内不裸奔
+  }
+  return generated;
+}
+
+export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString()) {
+  const nowMs = Date.parse(nowIso);
+  const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const cutoff = new Date(baseMs - SPEED_FEEDBACK_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
+  await db.prepare("DELETE FROM speed_feedback WHERE created_at < ?").bind(cutoff).run();
+  await db
+    .prepare(`DELETE FROM speed_feedback WHERE id NOT IN (SELECT id FROM speed_feedback ORDER BY id DESC LIMIT ${SPEED_FEEDBACK_MAX_ROWS})`)
+    .run();
 }
 
 export async function hashClientIp(ip, salt = "") {
@@ -59,6 +118,11 @@ export async function insertFeedback(env, entry) {
       .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null)
       .run();
+    try {
+      await pruneSpeedFeedback(env.SPEED_DB, entry.at);
+    } catch (error) {
+      console.warn(`speed feedback prune failed: ${error?.message || error}`);
+    }
     return "d1";
   }
 

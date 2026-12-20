@@ -1,7 +1,7 @@
 import { requireAuthAsync } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
 import { jsonResponse } from "../utils/response.js";
-import { hashClientIp, hashSalt, insertFeedback, isD1, loadFeedback, summarizeFeedback } from "./speedtest-db.js";
+import { hashClientIp, insertFeedback, isD1, loadFeedback, resolveHashSalt, summarizeFeedback } from "./speedtest-db.js";
 
 function getClientIp(request) {
   return request.headers.get("cf-connecting-ip") || request.headers.get("x-forwarded-for")?.split(",")[0].trim() || "unknown";
@@ -10,6 +10,14 @@ function getClientIp(request) {
 export async function handleSpeedtestFeedbackPost(request, env) {
   const rate = checkRateLimit(request);
   if (!rate.allowed) return jsonResponse({ error: rate.error }, rate.status);
+
+  // P-11: 匿名回测在绑 D1 时可写库。默认限流（10 次/分/isolate）太松，匿名再加一道严限流（3 次/分）；
+  // 跨 isolate 仍可绕过内存计数，所以 D1 侧另有保留清理兜底，真要硬限流请在 Zone/WAF 层加规则。
+  const authNow = await requireAuthAsync(request, env);
+  if (!authNow.authorized) {
+    const anonRate = checkRateLimit(request, { keyPrefix: "speedtest-anon", maxAttempts: 3, windowMs: 60_000, blockMs: 300_000 });
+    if (!anonRate.allowed) return jsonResponse({ error: anonRate.error }, anonRate.status);
+  }
 
   let body;
   try {
@@ -34,13 +42,13 @@ export async function handleSpeedtestFeedbackPost(request, env) {
     ipCountry,
     isp,
     speedMbps: Math.round(speedMbps * 100) / 100,
-    clientHash: await hashClientIp(clientIp, hashSalt(env)),
+    clientHash: await hashClientIp(clientIp, await resolveHashSalt(env)),
   };
 
   // 没绑 D1 时回退 KV 会每次写一次 KV；匿名请求能把全账号每天 1000 次免费写额度刷光，
   // 连带 Actions 写 KV 失败。所以 KV 回退只接受管理 token，匿名回传直接跳过。
   if (!isD1(env)) {
-    const auth = await requireAuthAsync(request, env);
+    const auth = authNow;
     if (!auth.authorized) {
       return jsonResponse({ ok: true, storage: "skipped", note: "未绑定 D1，匿名测速结果不落库" }, 202);
     }

@@ -199,10 +199,10 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP） |
+| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP）。关闭匿名时请同时设仓库变量 `vars.SUB_PUBLIC`，部署的 bootstrap 会把它写进运行时 `wrangler.toml` 的 `[vars]`，只设 Pages 仪表盘明文变量可能在部署时被清掉 |
 | `SUB_READ_TOKEN` | 空 | 只读 token（`?t=` 或 `Authorization: Bearer`），用于订阅类接口 |
 | `SUB_TOKEN` | 空 | 管理 token，用于 `/health/full`、`/api/template`、`/api/ip-feedback` 等；也可以用 `/setup.html` 存进 KV |
-| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位） |
+| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位，建议 16 位以上随机串）；错 5 次锁 15 分钟（次数存 KV，所有 isolate 共用） |
 | `SUB_RELAY_BONUS_MS` | `60` | 反代 IP（`relay-*`、`cmliu*` 源）国内实测通过时的排序加分（ms），`0` 关闭；负数 / 非法回退为 60，上限 200 |
 | `SUB_LANDING` | 跟随 Actions | 落地白名单；不填时使用 China Probe 写入 KV 的那份 |
 | `SUB_DEFAULT_ISP` | 跟随 Actions | 默认运营商；不填时使用 China Probe 写入 KV 的那份 |
@@ -219,7 +219,7 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `SUB_TOKEN_ROTATE_DAYS` | 只读 token 按天数周期自动派生轮换，默认关闭 |
 | `SUB_ALLOWED_IPS` | token 鉴权接口的来源 IP 白名单，逗号分隔 |
 | `ALLOW_QUERY_TOKEN` | `1`：管理接口额外接受 `?token=`（默认只接受 `Authorization: Bearer`） |
-| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时不加盐 |
+| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时自动生成一把随机盐存进 KV（`SPEEDTEST_CLIENT_HASH_SALT`），不再裸哈希 |
 | `SUB_RTT_DROP_MS` | 实测延迟超过该值不算通过，默认 `1000` |
 | `SUB_PREFERRED_PORTS` | 覆盖端口优先顺序，如 `443,8443,2053` |
 | `SUB_ROTATE_HOSTS` / `CHECK_HOSTS` | 与 Actions 同名变量含义相同，Pages 端优先 |
@@ -333,11 +333,11 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 ## 安全
 
-- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。在 Pages 设 `SUB_PUBLIC=0` 后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。
+- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。在 Pages 设 `SUB_PUBLIC=0` 后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。公开模式下匿名 `/sub` 响应可被边缘缓存 600 秒（带 token 的响应不缓存），匿名读另有 60 次/分钟限流。
 - **管理 token 只走请求头。** 管理接口默认只接受 `Authorization: Bearer`，不要把管理 token 拼进 URL 或客户端订阅。
-- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
+- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位，建议 16 位以上）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。设置码错 5 次在 KV 里锁 15 分钟（跨 isolate 生效），锁满自动过期。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
 - **状态页打码。** `/status` 对匿名访问只显示 `a***.example.com` 这样的域名。
-- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时不加盐，建议单独设置 `IP_HASH_SALT`。未绑定 D1 时，匿名测速结果不落库。
+- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时自动生成随机盐存进 KV。未绑定 D1 时，匿名测速结果不落库；绑定 D1 时匿名回测限流 3 次/分钟，表内只保留最近 90 天、最多 5000 行。内存限流按 isolate 计数，要硬限流请在 Zone/WAF 层加规则。
 - **静态页面安全头。** `public/_headers` 禁止被 iframe 嵌入并带 CSP；`robots.txt` 禁止索引。
 - **仓库扫描。** Security 工作流在 push 与 PR 上做密钥泄露与代码扫描。请勿把真实 UUID、token 提交进仓库。
 

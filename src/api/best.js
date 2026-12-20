@@ -1,4 +1,5 @@
 import { requireReadAuth } from "../security/auth.js";
+import { checkRateLimit } from "../security/rate-limit.js";
 import { jsonResponse, unauthorizedResponse } from "../utils/response.js";
 import { readBestIpsVersion } from "./kv.js";
 import { loadIpScores } from "./ip-feedback.js";
@@ -11,6 +12,11 @@ const MAX_POOL_NODES = 300;
 export async function handleBest(request, env) {
   const auth = await requireReadAuth(request, env);
   if (!auth.authorized) return unauthorizedResponse();
+  // P-09: 公开模式下匿名读加一道限流，响应允许边缘缓存 60 秒（带 token 的请求仍不缓存）
+  if (auth.public) {
+    const readRate = checkRateLimit(request, { keyPrefix: "best-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
+    if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
+  }
 
   const url = new URL(request.url);
   const requested = Number(url.searchParams.get("n") || 20);
@@ -52,5 +58,5 @@ export async function handleBest(request, env) {
     measured,
     ...(droppedUnreachable > 0 ? { droppedUnreachable } : {}),
     ...(filterInfo ? { filter: filterInfo } : {}),
-  });
+  }, 200, auth.public ? { "Cache-Control": "public, max-age=60" } : { "Cache-Control": "private, no-store" });
 }

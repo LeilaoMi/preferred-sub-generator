@@ -10,11 +10,12 @@ function withSecurityHeaders(headers = {}) {
   return { ...SECURITY_HEADERS, ...headers };
 }
 
-export function jsonResponse(data, status = 200) {
+export function jsonResponse(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data, null, 2), {
     status,
     headers: withSecurityHeaders({
       "Content-Type": "application/json; charset=utf-8",
+      ...extraHeaders,
     }),
   });
 }
@@ -27,7 +28,7 @@ export function textResponse(text, contentType = "text/plain; charset=utf-8") {
   });
 }
 
-export async function cachedTextResponse(text, contentType = "text/plain; charset=utf-8") {
+export async function cachedTextResponse(text, contentType = "text/plain; charset=utf-8", extraHeaders = {}) {
   const data = new TextEncoder().encode(text);
   const digest = await crypto.subtle.digest("SHA-256", data);
   const etag = `"${Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("").slice(0, 32)}"`;
@@ -36,6 +37,7 @@ export async function cachedTextResponse(text, contentType = "text/plain; charse
       "Content-Type": contentType,
       "Cache-Control": "public, max-age=600",
       "ETag": etag,
+      ...extraHeaders,
     }),
   });
 }

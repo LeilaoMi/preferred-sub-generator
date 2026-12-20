@@ -22,13 +22,13 @@
 
 - [ ] 需要直接订阅使用服务端模板时：已设 `SUB_READ_TOKEN`（只读访问 `/sub`、`/best`、`/versions`），以及 `VLESS_*` 节点变量。
 - [ ] 需要管理接口时：已设 `SUB_TOKEN`，或设 `SETUP_CODE` 后通过 `/setup.html` 设置管理 token。
-- [ ] 想关闭匿名订阅时：已设 `SUB_PUBLIC=0`。
+- [ ] 想关闭匿名订阅时：已设 `SUB_PUBLIC=0`，且仓库变量 `vars.SUB_PUBLIC` 同为 `0`（只设仪表盘明文变量会被部署清掉）。
 - [ ] 改完变量后已重新部署。
 
 ## 4. 验证
 
 - [ ] `/status` 返回 JSON，`updatedAt` 是最近时间，`cnProbe.lastRunAt` 有值。
-- [ ] `/health` 返回 `{"ok":true}`。
+- [ ] `/health` 返回 `{"ok":true}`（刚部署完、首次 Update 班还没跑过时池是空的，会返回 503，等首次更新写入候选池后再验）。
 - [ ] 模拟 edgetunnel 请求 `/sub?host=example.com&uuid=00000000-0000-4000-8000-000000000000`（UA 含 `edgetunnel`）返回 base64 文本，解码后至少有 1 个节点。
 - [ ] edgetunnel 面板填 `sub://你的部署域名`，关闭「随机 IP」，「验证优选 API」能看到 IP。
 - [ ] 绑了 `ct.` / `cu.` / `cm.` 子域名时，各自能返回结果。

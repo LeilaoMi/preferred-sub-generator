@@ -36,6 +36,13 @@ function createD1Env() {
               });
               return { success: true };
             }
+            if (sql.startsWith("DELETE FROM speed_feedback WHERE created_at <")) {
+              const cutoff = args[0];
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                if (rows[i].created_at < cutoff) rows.splice(i, 1);
+              }
+              return { success: true };
+            }
             throw new Error(`Unexpected run: ${sql}`);
           },
           async all() {
@@ -49,6 +56,10 @@ function createD1Env() {
         async run() {
           if (sql.startsWith("CREATE ")) {
             db.schemaRuns += 1;
+            return { success: true };
+          }
+          if (sql.startsWith("DELETE FROM speed_feedback")) {
+            if (rows.length > 5000) rows.splice(0, rows.length - 5000);
             return { success: true };
           }
           throw new Error(`Unexpected unbound run: ${sql}`);

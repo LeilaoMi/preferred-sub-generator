@@ -26,6 +26,54 @@ function setupCodeOk(env, candidate) {
   return diff === 0;
 }
 
+// P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。设置窗口期再加一层 KV 持久锁：
+// 15 分钟窗口内错 5 次锁 15 分钟，状态存 KV（所有 isolate 读同一份；KV 最终一致，极端并发下计数可能略少于真实值，仍远强于纯内存）。
+// 锁自动过期，不会把部署者永久锁死；设置成功后立即清零。
+export const SETUP_ATTEMPTS_KEY = "SETUP_ATTEMPTS";
+const SETUP_MAX_FAILURES = 5;
+const SETUP_WINDOW_MS = 15 * 60 * 1000;
+const SETUP_LOCK_MS = 15 * 60 * 1000;
+
+async function readSetupAttempts(env) {
+  try {
+    const raw = await env.SUB_KV?.get(SETUP_ATTEMPTS_KEY);
+    const parsed = raw ? JSON.parse(raw) : null;
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      failures: Number.isFinite(parsed.failures) ? parsed.failures : 0,
+      windowStart: Number.isFinite(parsed.windowStart) ? parsed.windowStart : 0,
+      blockedUntil: Number.isFinite(parsed.blockedUntil) ? parsed.blockedUntil : 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function recordSetupFailure(env, now = Date.now()) {
+  const state = (await readSetupAttempts(env)) || { failures: 0, windowStart: now, blockedUntil: 0 };
+  if (!state.windowStart || now - state.windowStart > SETUP_WINDOW_MS) {
+    state.failures = 0;
+    state.windowStart = now;
+    state.blockedUntil = 0;
+  }
+  state.failures += 1;
+  if (state.failures >= SETUP_MAX_FAILURES) state.blockedUntil = now + SETUP_LOCK_MS;
+  try {
+    await env.SUB_KV?.put(SETUP_ATTEMPTS_KEY, JSON.stringify(state));
+  } catch {
+    // KV 写失败时退回单 isolate 限流，不因计数失败放行设置本身的校验
+  }
+  return state;
+}
+
+async function clearSetupAttempts(env) {
+  try {
+    await env.SUB_KV?.delete?.(SETUP_ATTEMPTS_KEY);
+  } catch {
+    // 清理失败不影响设置成功
+  }
+}
+
 export async function handleAdminSetupGet(request, env) {
   const locked = await setupLocked(env);
   return jsonResponse({ setupRequired: !locked, setupEnabled: !locked && String(env.SETUP_CODE || "").length >= 8 });
@@ -53,9 +101,17 @@ export async function handleAdminSetupPost(request, env) {
   } catch {
     return jsonResponse({ error: "Invalid JSON body" }, 400);
   }
+  const now = Date.now();
+  const attempts = await readSetupAttempts(env);
+  if (attempts?.blockedUntil > now) {
+    const retryAfter = Math.ceil((attempts.blockedUntil - now) / 1000);
+    return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+  }
   if (!setupCodeOk(env, body && body.setupCode)) {
+    await recordSetupFailure(env, now);
     return jsonResponse({ error: "设置码不正确" }, 403);
   }
+  await clearSetupAttempts(env);
   const token = String(body && body.token ? body.token : "").trim();
   if (token.length < MIN_TOKEN_LENGTH) {
     return jsonResponse({ error: `管理 token 至少 ${MIN_TOKEN_LENGTH} 位` }, 400);

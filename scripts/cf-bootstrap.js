@@ -58,9 +58,14 @@ export async function ensurePagesProject({ account, token, project, fetchImpl })
   return { created: true };
 }
 
-export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03" }) {
+export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03", vars = {} }) {
   let text = `name = "${project}"\npages_build_output_dir = "public"\ncompatibility_date = "${compatibilityDate}"\n\n[[kv_namespaces]]\nbinding = "SUB_KV"\nid = "${kvId}"\n`;
   if (d1Id) text += `\n[[d1_databases]]\nbinding = "SPEED_DB"\ndatabase_name = "${d1Name}"\ndatabase_id = "${d1Id}"\n`;
+  // P-10: 非密钥变量（如 SUB_PUBLIC=0）要写进 [vars] 持久化，否则 wrangler 部署会清掉只设在仪表盘的明文变量、保护静默失效。
+  const varEntries = Object.entries(vars || {}).filter(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && value !== undefined && value !== null && String(value).trim() !== "");
+  if (varEntries.length > 0) {
+    text += "\n[vars]\n" + varEntries.map(([key, value]) => `${key} = ${JSON.stringify(String(value).trim())}`).join("\n") + "\n";
+  }
   return text;
 }
 
@@ -81,12 +86,19 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   const d1 = await ensureD1({ account, token, name: DEFAULTS.d1Name, fallbackId: env.CLOUDFLARE_NAMESPACE_ID ? readCommitted(committed, "database_id") : "", fetchImpl });
   const pages = env.BOOTSTRAP_PAGES === "1" ? await ensurePagesProject({ account, token, project, fetchImpl }) : { created: false };
 
-  await fs.writeFile(wranglerPath, renderWrangler({ project, kvId: kv.id, d1Id: d1.id, d1Name: DEFAULTS.d1Name, compatibilityDate: readCommitted(committed, "compatibility_date") || undefined }));
+  // SUB_PUBLIC 来源优先级：本次 bootstrap 的环境（deploy 工作流传入的仓库变量 vars.SUB_PUBLIC）> 仓库 wrangler.toml 里已写好的 [vars]
+  const committedSubPublic = (committed.match(/SUB_PUBLIC\s*=\s*"([^"]*)"/) || [])[1] || "";
+  const subPublic = String(env.SUB_PUBLIC || "").trim() || committedSubPublic.trim();
+  const vars = subPublic ? { SUB_PUBLIC: subPublic } : {};
+  if (!subPublic) {
+    console.warn("未检测到 SUB_PUBLIC 持久化配置（仓库变量 vars.SUB_PUBLIC 或 wrangler.toml [vars]）：只设在 Pages 仪表盘的明文变量可能被本次部署清掉，设 SUB_PUBLIC=0 前请同时把它放进仓库变量");
+  }
+  await fs.writeFile(wranglerPath, renderWrangler({ project, kvId: kv.id, d1Id: d1.id, d1Name: DEFAULTS.d1Name, compatibilityDate: readCommitted(committed, "compatibility_date") || undefined, vars }));
   if (env.GITHUB_ENV) {
     await fs.appendFile(env.GITHUB_ENV, `CLOUDFLARE_NAMESPACE_ID=${kv.id}\nPAGES_PROJECT=${project}\n`);
   }
   console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
-  return { kv, d1, pages, project };
+  return { kv, d1, pages, project, vars };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
