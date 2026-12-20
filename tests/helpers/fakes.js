@@ -91,12 +91,13 @@ export function createSetupD1({ throwOnRead = false } = {}) {
                 return { success: true, meta: { changes: 1 } };
               }
               if (sql.includes("setup-claim")) {
-                // Cue 2109 claim：真实 bind 共 7 参 args=[claimAt, windowStart, max, -BASE, freshIssuedCeiling, -BASE, claimCeiling]；
-                // 失败超限、宽限内已有已发行标记（at < -BASE 且 < freshIssuedCeiling）、或已有未过期在途
-                // claim（(-BASE,0) 值域内 at<0 且 at<claimCeiling=args[6]）都拒；超宽限旧标记不挡 claim。
+                // Cue 2109/2211 claim：真实 bind 共 6 参 args=[claimAt, windowStart, max, -BASE, -BASE, claimCeiling]；
+                // 失败超限、已有任何已发行标记（at < -BASE=args[3]，不论年龄）、或已有未过期在途
+                // claim（(-BASE,0) 值域内 at<0 且 at>args[4] 且 at<claimCeiling=args[5]）都拒。
+                // 没有宽限失效分支：超龄旧标记仍挡 claim（与真实 SQL 的 setup-issued-exists 子句同口径）。
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
                 const blocked = failures >= args[2]
-                  || rows.some((r) => (r.at < args[3] && r.at < args[4]) || (r.at < 0 && r.at > args[3] && r.at < args[6]));
+                  || rows.some((r) => r.at < args[3] || (r.at < 0 && r.at > args[4] && r.at < args[5]));
                 if (blocked) return { success: true, meta: { changes: 0 } };
               } else if (sql.includes("SELECT ? WHERE")) {
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
@@ -128,14 +129,6 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               return { success: true, meta: { changes: deleted } };
             }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
-              if (sql.includes("setup-expired-issued-recovery")) {
-                // Cue 2109 恢复删除：args=[-BASE, expiredCeiling]，只删已发行标记值域内超宽限的行。
-                let deleted = 0;
-                for (let i = rows.length - 1; i >= 0; i -= 1) {
-                  if (rows[i].at < args[0] && rows[i].at >= args[1]) { rows.splice(i, 1); deleted += 1; }
-                }
-                return { success: true, meta: { changes: deleted } };
-              }
               if (sql.includes("WHERE at = ?")) {
                 let deleted = 0;
                 for (let i = rows.length - 1; i >= 0; i -= 1) {

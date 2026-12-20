@@ -42,17 +42,17 @@ const SETUP_WINDOW_MS = 15 * 60 * 1000;
 const SETUP_LOCK_MS = 15 * 60 * 1000;
 // 在途 claim 有效期：claim 落库后若请求死在写 token 之前（崩溃/超时），其负行只挡
 // TTL 这么久，不会把网页设置永久锁住；独立的永久已发行标记行在写 token 前
-// 先落库（Cue 2054），不受 TTL 约束（超宽限且 KV 无 token 时可恢复删除，见 SETUP_ISSUED_RECOVERY_MS），写 token 成功后再删本次 claim 负行。
+// 先落库（Cue 2054），不受 TTL 约束、也不会随时间自动删除（Cue 2211），写 token 成功后再删本次 claim 负行。
 const SETUP_CLAIM_TTL_MS = 15 * 60 * 1000;
 // 已发行标记编码：标记行 at = -(SETUP_ISSUED_BASE + 本请求 claim 时刻ms) = claimAt - BASE。
 // 用 claim 时刻而非判定时刻派生标记值，是让 INSERT 结果未知时的回读只认本请求值：竞争者
 // 必须等本 claim 过期后才能落自己的 claim，其 claim 时刻至少晚一个 TTL，派生标记值必不相同
 // （Cue 2127）。BASE 大于任何 epoch 毫秒，claim 负行（-now）永远落不进标记取值范围，两类行
-// 可由值域区分。恢复宽限自 claim 时刻起算；标记至多在 claim 后一个 TTL 内落库，所以实际恢复
-// 等待是 45–60 分钟，仍远大于 KV 传播窗口：发行中断（标记已落、KV token 未写成）或撤标记
-// 终极失败后，标记超过恢复宽限且 KV 仍无 token 时，同码重试可条件删除旧标记重新发行。
+// 可由值域区分。标记不会随年龄或单次 KV miss 自动删除：Cloudflare KV 跨位置传播
+// 没有 1 小时硬上限，超宽限后在别的 PoP 读不到 token 也不能证明从未落字，按旧宽限
+// 删标记会双发并覆盖首 token（Cue 2211）。发行中断/结果不明时标记留守挡住再发行，
+// 只能由部署者显式人工恢复（定位方法与步骤见 README/部署文档）后重新发行。
 const SETUP_ISSUED_BASE = 4000000000000;
-const SETUP_ISSUED_RECOVERY_MS = 60 * 60 * 1000;
 
 function setupAttemptsUnavailable(error) {
   const err = new Error("setup attempts unavailable");
@@ -123,18 +123,18 @@ async function d1RecordSetupFailure(env, now) {
 
 // 正确码 claim 的条件插入（发 token 线性化链第一环）：与错误落行同为单语句原子门控，
 // 在「窗口内失败 <5」之外还要求不存在在途 claim（负值 at 行未过期、且不在已发行标记值域内）
-// 和宽限内已发行标记（at < -BASE 且内嵌 claim 时刻距今 < 宽限）。过期超过宽限的旧标记不挡 claim——
-// 其条件删除在 claim 落库后、标记插入前执行（见 d1DeleteExpiredIssuedMarkers）。
+// 和任何已发行标记（at < -BASE，不论年龄）：旧标记不随时间失效，claim 直接被它挡住，
+// 不存在「过期后先删标记再重发」分支。
 // 两个正确请求并发时至多一条 claim 落库；败者按 diagnostics 分流：已发行回 403、
 // 在途回 409、失败锁回 429（见 handleAdminSetupPost）。胜者在写 KV 的途中 claim 负行仍在
 // （标记行先落、claim 行写成功后才删），败者在此就被挡住，不会等胜者写完、KV 又还没传播到
 // 败者 PoP 时读到「未设置」再成功一遍并覆盖胜者的 token。
 async function d1ConditionalClaim(env, now) {
   // 在途 claim 判定：负行 at=-t0 在 now-t0 < TTL 时仍在途，即 at < -(now-TTL) = TTL-now。
-  // 已发行标记判定：at < -BASE 且内嵌 claim 时刻（-at-BASE）距今 < 宽限，即 at < -(BASE+now-宽限)。
+  // 已发行标记判定：at < -BASE 的行无论年龄一律存在性阻断（Cue 2211：没有宽限失效）。
   const result = await env.SPEED_DB.prepare(
-    "INSERT INTO setup_failures(at) SELECT ? /*setup-claim*/ WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ? AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < ? AND at < ?) AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < 0 AND at > ? AND at < ?)",
-  ).bind(-now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES, -SETUP_ISSUED_BASE, -(SETUP_ISSUED_BASE + now - SETUP_ISSUED_RECOVERY_MS), -SETUP_ISSUED_BASE, SETUP_CLAIM_TTL_MS - now).run();
+    "INSERT INTO setup_failures(at) SELECT ? /*setup-claim*/ WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ? AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < ? /*setup-issued-exists*/) AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < 0 AND at > ? AND at < ?)",
+  ).bind(-now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES, -SETUP_ISSUED_BASE, -SETUP_ISSUED_BASE, SETUP_CLAIM_TTL_MS - now).run();
   return Number(result?.meta?.changes || 0);
 }
 
@@ -149,21 +149,20 @@ async function d1SetupClaimState(env, now) {
     throw setupAttemptsUnavailable(error);
   }
   const times = (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v));
-  // 已发行标记行（at < -BASE，内嵌 claim 时刻 = -at-BASE）：宽限内报已发行，超宽限置 expiredIssued
-  // 供恢复路径识别（handler 只在 KV 无 token 时走到这里，见 d1DeleteExpiredIssuedMarkers）。
+  // 已发行标记行（at < -BASE，内嵌 claim 时刻 = -at-BASE）：不论年龄一律报已发行
+  // （Cue 2211：没有宽限失效，超龄旧标记同样挡再发行，直到显式人工恢复删行）。
   const issuedMarks = times.filter((at) => at < -SETUP_ISSUED_BASE);
-  const freshIssued = issuedMarks.some((at) => now - (-at - SETUP_ISSUED_BASE) < SETUP_ISSUED_RECOVERY_MS);
-  const expiredIssued = issuedMarks.length > 0 && !freshIssued;
+  const issued = issuedMarks.length > 0;
   // 发行途中标记行与 claim 负行并存时先报在途：另一个正确请求此刻是「在途」409，
   // 不是「已发行」403（Cue 2030 口径）；claim 行删掉后只剩标记行，才报已发行。
   // claim 负行只看 (-BASE, 0) 值域内的行，标记编码行不算在途 claim。
   const activeClaims = times.filter((at) => at < 0 && at > -SETUP_ISSUED_BASE && now + at < SETUP_CLAIM_TTL_MS);
   if (activeClaims.length > 0) {
     const latestClaimAt = Math.max(...activeClaims.map((at) => -at));
-    return { state: "in_progress", retryAfterMs: Math.max(1, SETUP_CLAIM_TTL_MS - (now - latestClaimAt)), expiredIssued };
+    return { state: "in_progress", retryAfterMs: Math.max(1, SETUP_CLAIM_TTL_MS - (now - latestClaimAt)) };
   }
-  if (freshIssued) return { state: "issued", expiredIssued };
-  return { state: "none", expiredIssued };
+  if (issued) return { state: "issued" };
+  return { state: "none" };
 }
 
 // best-effort 释放本次 claim：清表被拒/出错、写 token 失败恢复后调用。释放再失败只告警——
@@ -242,7 +241,7 @@ async function d1PersistIssuedMarker(env, claimAt) {
       const diagnosticNow = Date.now();
       try {
         const claimState = await d1SetupClaimState(env, diagnosticNow);
-        if (claimState.state !== "none" || claimState.expiredIssued) return { state: "refused", encodedIssuedAt };
+        if (claimState.state !== "none") return { state: "refused", encodedIssuedAt };
       } catch {
         return { state: "refused", encodedIssuedAt };
       }
@@ -263,10 +262,9 @@ async function d1PersistIssuedMarker(env, claimAt) {
   return { state: "unavailable", encodedIssuedAt };
 }
 
-// 撤销本次已发行标记行（按本次编码值精确删除）：写 token 终极失败、标记状态未知时调用，
-// 至多重试 3 次。删不成也不再是永久锁：标记带 claim 时刻，超宽限后恢复路径会条件删除它
-// （见 d1DeleteExpiredIssuedMarkers；handler 只在 KV 无 token 时走到恢复，宽限远大于 KV
-// 传播窗口，已发行 token 不会被陈旧读误伤）。claim 独占保证场上没有别人的标记行。
+// 撤销本次已发行标记行（按本次编码值精确删除）：仅标记状态未知/不可用（token 尚未写入）时调用，
+// 至多重试 3 次。删不成时标记留守挡住再发行、不再自动失效：只能由部署者显式人工恢复
+// 精确删行（Cue 2211；没有「超宽限 + KV 无 token 自动补删」分支）。claim 独占保证场上没有别人的标记行。
 async function d1RevertIssuedMarkerBestEffort(env, encodedIssuedAt) {
   try {
     await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
@@ -284,20 +282,6 @@ async function d1RevertIssuedMarkerBestEffort(env, encodedIssuedAt) {
   }
 }
 
-// 恢复路径（发行中断补偿）：删除超过宽限的旧已发行标记行。只在 claim 已落库后调用，且
-// handler 入口的 setupLocked 已确认 KV 无 token——宽限（1h）远大于 KV 最终一致传播窗口，
-// 「标记超宽限 + KV 仍无 token」只能是发行中断残留（标记提交后、写 token 前崩溃，或撤销
-// 终极失败），不可能是正常已发行（正常发行必在宽限内已写 KV 并回 200）。删除再失败不抛：
-// 标记插入门控仍会拒并由 handler 诊断 expiredIssued 回 503，下次重试再删。
-async function d1DeleteExpiredIssuedMarkers(env, now) {
-  try {
-    await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
-    await env.SPEED_DB.prepare("DELETE FROM setup_failures WHERE at < ? AND at >= ? /*setup-expired-issued-recovery*/")
-      .bind(-SETUP_ISSUED_BASE, -(SETUP_ISSUED_BASE + now - SETUP_ISSUED_RECOVERY_MS)).run();
-  } catch (error) {
-    console.warn(`setup expired issued marker cleanup failed: ${error?.message || error}`);
-  }
-}
 async function d1ClaimCorrectAttempt(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   let changes;
@@ -414,7 +398,7 @@ export async function handleAdminSetupPost(request, env) {
     const claim = await d1ClaimCorrectAttempt(env, now);
     if (!claim.claimed) {
       if (claim.state === "issued") {
-        return jsonResponse({ error: "管理 token 已设置，无需重复设置" }, 403);
+        return jsonResponse({ error: "管理 token 已发行，无需重复设置；若确认发行未完成，请按部署文档显式人工恢复" }, 403);
       }
       if (claim.state === "in_progress") {
         const retryAfter = Math.max(1, Math.ceil((claim.retryAfterMs || 1000) / 1000));
@@ -423,18 +407,17 @@ export async function handleAdminSetupPost(request, env) {
       const retryAfter = Math.ceil((claim.blockedUntil - now) / 1000);
       return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
     }
-    // 顺序：claim → 删除超宽限旧标记（恢复路径，只可能在入口已确认 KV 无 token 时执行到）→
-    // 条件已发行标记落库（线性化点）→ 写 token → 成功后删 claim 行并清理失败行。标记确认前
-    // 绝不写 KV token、失败行也还没删：标记落不进时 token 从未存在（无写后回滚删除路径）；
+    // 顺序：claim → 条件已发行标记落库（线性化点）→ 写 token → 成功后删 claim 行并清理失败行。
+    // 标记确认前绝不写 KV token、失败行也还没删：标记落不进时 token 从未存在（无写后回滚删除路径）；
     // 写 token 失败时失败行原样保留（无快照恢复插入）；但结果不明时不撤标记（Instinct终审）。
-    // 标记带 claim 时刻，真未落字时超宽限后恢复路径补删，不再是无 token 永久锁（Cue 2109）。
-    await d1DeleteExpiredIssuedMarkers(env, Date.now());
+    // claim 与标记门控都不认宽限：场上已有标记（不论年龄）时 claim 就落不进，入口的单次
+    // KV miss 只证明「这个 PoP 还没读到」，不触发任何删标记分支（Cue 2211）。
     const marker = await d1PersistIssuedMarker(env, claim.claimAt);
     const issuedMarkerAt = marker.encodedIssuedAt;
     if (marker.state === "refused") {
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
-      // 门控拒绝后重新诊断：胜者已发行回 403、另一请求在途回 409、旧标记超宽限但删除没成
-      // 回 503（下次重试再走恢复删除）；其余按失败锁回 429，诊断/回读抛错保守回 429。
+      // 门控拒绝后重新诊断：胜者已发行回 403、另一请求在途回 409；其余按失败锁回 429，
+      // 诊断/回读抛错保守回 429。
       let claimState = null;
       const diagnosticNow = Date.now();
       try {
@@ -443,14 +426,11 @@ export async function handleAdminSetupPost(request, env) {
         claimState = null;
       }
       if (claimState?.state === "issued") {
-        return jsonResponse({ error: "管理 token 已设置，无需重复设置" }, 403);
+        return jsonResponse({ error: "管理 token 已发行，无需重复设置；若确认发行未完成，请按部署文档显式人工恢复" }, 403);
       }
       if (claimState?.state === "in_progress") {
         const retryAfter = Math.max(1, Math.ceil((claimState.retryAfterMs || 1000) / 1000));
         return jsonResponse({ error: `设置正在进行中，请在 ${retryAfter}s 后重试` }, 409);
-      }
-      if (claimState?.expiredIssued) {
-        throw setupAttemptsUnavailable(new Error("expired issued marker cleanup pending"));
       }
       let retryAfter = Math.ceil(SETUP_LOCK_MS / 1000);
       try {
@@ -463,7 +443,7 @@ export async function handleAdminSetupPost(request, env) {
     }
     if (marker.state === "unknown") {
       // 标记到底落没落读确认不了：撤掉可能已落的标记行再释放 claim，回 503 可同码重试。
-      // 撤标记再失败也不再永久锁：标记带 claim 时刻，超宽限后恢复路径补删（KV 此时无 token）。
+      // 撤标记再失败时标记留守挡再发行，只能显式人工恢复删行（Cue 2211）。
       await d1RevertIssuedMarkerBestEffort(env, issuedMarkerAt);
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
       throw setupAttemptsUnavailable(new Error("setup issuance marker state unknown"));
@@ -477,22 +457,21 @@ export async function handleAdminSetupPost(request, env) {
     // 哈希，幂等）。终极失败（Instinct终审）：不撤标记、只释放 claim 回 503——报错证明不了
     // KV 没落字（第一次 put 可能已生效只是响应丢失），撤标记会丢掉唯一的跨实例发行凭据，
     // 另一 PoP 在 KV 传播窗口内 stale miss 时可再发行覆盖。标记留守时真落字被正确挡住再发行；
-    // 真没落字时超恢复宽限且 KV 无 token 后恢复路径条件删除旧标记，同码可重新发行。失败行从未被删，计数不丢。
+    // 真没落字时标记同样留守、后续正确请求回 403，只能显式人工恢复（Cue 2211）。失败行从未被删，计数不丢。
     const tokenHash = await sha256Hex(token);
     let putOk = false;
-    let putError;
     for (let attempt = 0; attempt < 3 && !putOk; attempt += 1) {
       try {
         await env.SUB_KV.put(KV_ADMIN_TOKEN_KEY, tokenHash);
         putOk = true;
       } catch (error) {
-        putError = error;
         console.warn(`setup token write failed: ${error?.message || error}`);
       }
     }
     if (!putOk) {
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
-      throw setupAttemptsUnavailable(putError);
+      // 结果不明专用 503（Cue 2211）：页面直接展示这句，明确提示先确认状态而非等宽限自动恢复。
+      return jsonResponse({ error: "管理 token 写入结果不明：可能已写入 KV 只是响应丢失，请稍后重新打开本页确认状态，不要改用新 token 重复设置；确认未发行时请按部署文档显式人工恢复" }, 503);
     }
     // 发行成立：删本次 claim 负行（标记行保留，永久挡再发行，不依赖 KV 传播），再条件清理
     // 窗口内失败行。清理再失败只告警——标记与 token 都已成立，留待 prune，不回滚成功。
@@ -505,6 +484,6 @@ export async function handleAdminSetupPost(request, env) {
     return jsonResponse({ ok: true });
   } catch (error) {
     console.warn(`admin setup unavailable: ${error?.message || error}`);
-    return jsonResponse({ error: "设置状态暂时不可用，请稍后重试" }, 503);
+    return jsonResponse({ error: "设置状态暂时不可用，请稍后重试；若刚提交过设置，token 可能已发行，请重新打开本页确认状态后再操作" }, 503);
   }
 }
