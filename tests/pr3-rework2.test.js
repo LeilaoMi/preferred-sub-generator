@@ -11,19 +11,9 @@ import { pickComboTargets } from "../scripts/china-host-check.js";
 const NOW = Date.parse("2026-12-20T00:00:00Z");
 const at = new Date(NOW).toISOString();
 
-function mapKv(entries = []) {
-  const data = new Map(entries);
-  return { async get(k) { return data.get(k) ?? null; }, async put(k, v) { data.set(k, v); } };
-}
-function subEnv(entries, extra = {}) {
-  return {
-    SUB_KV: mapKv(entries), SUB_TOKEN: "secret-token", SUB_READ_TOKEN: "read-token",
-    VLESS_UUID: "11111111-1111-4111-8111-111111111111", VLESS_SNI: "example.com", VLESS_HOST: "example.com",
-    VLESS_PATH: "/ws", VLESS_PORT: "443", VLESS_TYPE: "ws", VLESS_SECURITY: "tls", ...extra,
-  };
-}
-const authReq = (path) => new Request(`https://example.com${path}`, { headers: { Authorization: "Bearer read-token" } });
-const fb = (address, colo, extra = {}) => ({ at, address, port: 443, rtt: 50, ok: true, colo, region: "CN-CT", clientHash: "h", ...extra });
+import { authReq, makeFb, mapKv, subEnv } from "./helpers/sub-fixtures.js";
+
+const fb = makeFb(at);
 
 test("P-21 scores never mix ports for same IP; portless legacy is fallback only", () => {
   const addr = "9.9.9.9";

@@ -14,19 +14,9 @@ import { buildUpdatePayload } from "../scripts/update-kv.js";
 const NOW = Date.parse("2026-12-20T00:00:00Z");
 const at = new Date(NOW).toISOString();
 
-function mapKv(entries = []) {
-  const data = new Map(entries);
-  return { async get(k) { return data.get(k) ?? null; }, async put(k, v) { data.set(k, v); } };
-}
-function subEnv(entries, extra = {}) {
-  return {
-    SUB_KV: mapKv(entries), SUB_TOKEN: "secret-token", SUB_READ_TOKEN: "read-token",
-    VLESS_UUID: "11111111-1111-4111-8111-111111111111", VLESS_SNI: "example.com", VLESS_HOST: "example.com",
-    VLESS_PATH: "/ws", VLESS_PORT: "443", VLESS_TYPE: "ws", VLESS_SECURITY: "tls", ...extra,
-  };
-}
-const authReq = (path) => new Request(`https://example.com${path}`, { headers: { Authorization: "Bearer read-token" } });
-const fb = (address, colo, extra = {}) => ({ at, address, port: 443, rtt: 50, ok: true, colo, region: "CN-CT", clientHash: "h", ...extra });
+import { authReq, makeFb, subEnv } from "./helpers/sub-fixtures.js";
+
+const fb = makeFb(at);
 const twoNodes = () => [
   ["BEST_IPS", JSON.stringify([{ address: "1.1.1.1", port: 443, colo: "HKG" }, { address: "1.1.1.2", port: 443, colo: "LAX" }])],
   ["IP_FEEDBACK", JSON.stringify([fb("1.1.1.1", "HKG"), fb("1.1.1.2", "LAX")])],

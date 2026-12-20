@@ -14,20 +14,10 @@ import { runHostCheck } from "../scripts/china-host-check.js";
 import { parseLandingColos } from "../src/utils/landing.js";
 import { runPayloadWithEnv } from "./helpers/payload-env.js";
 
-function mapKv(entries = []) {
-  const data = new Map(entries);
-  return { _data: data, async get(k) { return data.get(k) ?? null; }, async put(k, v) { data.set(k, v); } };
-}
-function subEnv(entries, extra = {}) {
-  return {
-    SUB_KV: mapKv(entries), SUB_TOKEN: "secret-token", SUB_READ_TOKEN: "read-token",
-    VLESS_UUID: "11111111-1111-4111-8111-111111111111", VLESS_SNI: "example.com", VLESS_HOST: "example.com",
-    VLESS_PATH: "/ws", VLESS_PORT: "443", VLESS_TYPE: "ws", VLESS_SECURITY: "tls", ...extra,
-  };
-}
-const authReq = (path) => new Request(`https://example.com${path}`, { headers: { Authorization: "Bearer read-token" } });
+import { authReq, makeFb, subEnv } from "./helpers/sub-fixtures.js";
+
 const freshAt = () => new Date().toISOString();
-const fb = (address, colo, extra = {}) => ({ at: freshAt(), address, port: 443, rtt: 50, ok: true, colo, region: "CN-CT", clientHash: "h", ...extra });
+const fb = makeFb(freshAt());
 const feedbackEntries = (list) => [["IP_FEEDBACK", JSON.stringify(list)], ["CN_PROBE_FEEDBACK", JSON.stringify(list)]];
 
 test("⑨ all: update 工作流按秒算年龄、未来时间戳 fail-closed、超 14 天跳过同步", () => {
@@ -181,26 +171,34 @@ test("M41-02 all: runHostCheck 组合测把目标端口写进 measurementOptions
   const created = [];
   const measurements = new Map();
   const trace = "fl=1\nh=1.my.cc\ncolo=HKG\n";
+  const netNames = { 4134: "Chinanet", 4837: "China Unicom", 9808: "China Mobile" };
   const fetchImpl = async (url, init = {}) => {
-    if (url.startsWith("https://api.cloudflare.com")) {
-      const key = decodeURIComponent(url.split("/values/")[1]);
-      if (init.method === "PUT") { kvData.set(key, init.body); return { ok: true, status: 200 }; }
-      return kvData.has(key) ? { ok: true, status: 200, text: async () => kvData.get(key) } : { ok: false, status: 404 };
-    }
     if (init.method === "POST") {
       const body = JSON.parse(init.body);
-      const id = `m${created.length}`;
       created.push(body);
+      const id = `m${created.length - 1}`;
       const results = body.locations.map((loc) => {
-        const network = { 4134: "Chinanet", 4837: "China Unicom", 9808: "China Mobile" }[loc.asn];
-        if (network === "China Mobile") return { probe: { network, asn: loc.asn }, result: { status: "failed", rawOutput: "read ECONNRESET" } };
-        return { probe: { network, asn: loc.asn }, result: { status: "finished", statusCode: 200, rawBody: trace, timings: { total: 500, tcp: 120 } } };
+        const probe = { network: netNames[loc.asn], asn: loc.asn };
+        const result = loc.asn === 9808
+          ? { status: "failed", rawOutput: "read ECONNRESET" }
+          : { status: "finished", statusCode: 200, rawBody: trace, timings: { total: 500, tcp: 120 } };
+        return { probe, result };
       });
       measurements.set(id, { status: "finished", results });
       return { ok: true, status: 202, json: async () => ({ id }) };
     }
-    const id = url.split("/").pop();
-    return { ok: true, status: 200, json: async () => measurements.get(id) };
+    if (url.includes("/values/")) {
+      const key = decodeURIComponent(url.split("/values/").pop());
+      if (init.method === "PUT") {
+        kvData.set(key, init.body);
+        return { ok: true, status: 200 };
+      }
+      return kvData.has(key)
+        ? { ok: true, status: 200, text: async () => kvData.get(key) }
+        : { ok: false, status: 404 };
+    }
+    const pollId = url.split("/").pop();
+    return { ok: true, status: 200, json: async () => measurements.get(pollId) };
   };
   const kv = { accountId: "a", namespaceId: "n", apiToken: "t" };
   const base = Date.parse("2026-12-20T00:00:00Z");
