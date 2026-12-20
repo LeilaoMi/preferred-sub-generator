@@ -121,6 +121,62 @@ test("P-01/P-07: 未过审手动条目凑数不顶替旧池，回退不刷 updat
   assert.deepEqual(JSON.parse(payload.BEST_IPS_TREND), previousTrend, "回退不追加趋势");
 });
 
+test("P-01 复审: 旧池回退但旧 STATUS 无可解析成功时间戳时 updatedAt 留 null，不冒充新鲜", async () => {
+  const previousBestIps = [{ address: "9.9.9.9", port: 443, name: "旧节点" }];
+  for (const previousStatus of [null, { updatedAt: "不是时间", lastSuccessfulRefreshAt: "also-bad", consecutiveFallbacks: 1 }]) {
+    const payload = await buildUpdatePayload({
+      nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
+      manualText: "1.1.1.1",
+      remoteSources: [],
+      previousBestIps,
+      previousStatus,
+      previousVersionIndex: ["BEST_IPS_OLD_NEW"],
+      previousTrend: [],
+      checkOne: async () => null,
+      downloadSpeedImpl: async () => null,
+      now: new Date("2026-06-03T00:00:00.000Z"),
+    });
+    const status = JSON.parse(payload.STATUS);
+    assert.equal(status.protectedByPrevious, true);
+    assert.equal(status.updatedAt, null, "无既往成功时间时不得拿本轮时间冒充新鲜（/health 应 503、/status 应 missing）");
+    assert.equal(status.lastSuccessfulRefreshAt, null);
+    assert.equal(payload.LAST_RUN_OK, "false");
+    assert.deepEqual(JSON.parse(payload.BEST_IPS), previousBestIps);
+  }
+});
+
+test("P-01 复审: 回退且无有效旧版本索引时不造今日新版本键，索引与 latest 清空", async () => {
+  const previousBestIps = [{ address: "9.9.9.9", port: 443, name: "旧节点" }];
+  for (const previousVersionIndex of [null, [123, null, ""]]) {
+    const payload = await buildUpdatePayload({
+      nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
+      manualText: "1.1.1.1",
+      remoteSources: [],
+      previousBestIps,
+      previousStatus: {
+        consecutiveFallbacks: 0,
+        lastSuccessfulRefreshAt: "2026-06-02T00:00:00.000Z",
+        updatedAt: "2026-06-02T00:00:00.000Z",
+        available: 1,
+      },
+      previousVersionIndex,
+      previousTrend: [],
+      checkOne: async () => null,
+      downloadSpeedImpl: async () => null,
+      now: new Date("2026-06-03T00:00:00.000Z"),
+    });
+    const status = JSON.parse(payload.STATUS);
+    assert.equal(status.protectedByPrevious, true);
+    assert.equal(status.updatedAt, "2026-06-02T00:00:00.000Z");
+    assert.equal(payload.BEST_IPS_LATEST_VERSION, "", "无有效版本索引、没有写新版本键时 latest 不得指向假新版");
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_VERSION_INDEX), []);
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), []);
+    assert.equal(payload.BEST_IPS_20260603T000000Z, undefined, "不得把降级旧池写成今日新版本");
+    assert.deepEqual(JSON.parse(payload.BEST_IPS), previousBestIps);
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_LAST), previousBestIps, "LAST 别名仍是旧池（非时间戳版本）");
+  }
+});
+
 const KV = { accountId: "a", namespaceId: "n", apiToken: "t" };
 
 function makeFetch(kvData, gp) {
@@ -218,6 +274,53 @@ test("P-02: china-probe 部分成功后限流，整轮仍判 failed 且游标不
   assert.equal(state.cursor, 2);
   assert.equal(state.lastRunAt, oldLastRunAt);
   assert.equal(kvData.has("CN_PROBE_FEEDBACK"), true, "部分成功结果照常写入反馈");
+});
+
+test("P-02 复审: 创建/等待成功但零条有效 entry（空 results / 全被忽略）判 failed 并冻结游标", async () => {
+  const scenarios = [
+    { name: "empty-results", measurement: { status: "finished", results: [] } },
+    {
+      name: "all-ignored",
+      measurement: {
+        status: "finished",
+        results: [4134, 4837, 9808].map((asn) => ({
+          probe: { network: "?", asn, city: "X" },
+          result: { status: "failed", rawOutput: "The measurement timed out while waiting for probes", statusCode: 0, timings: {} },
+        })),
+      },
+    },
+  ];
+  for (const scenario of scenarios) {
+    const oldLastRunAt = "2026-12-07T10:00:00.000Z";
+    const kvData = new Map([
+      ["BEST_IPS", JSON.stringify([
+        { address: "1.1.1.1", port: 443 },
+        { address: "1.1.1.2", port: 443 },
+        { address: "1.1.1.3", port: 443 },
+      ])],
+      ["CN_PROBE_STATE", JSON.stringify({ cursor: 1, lastRunAt: oldLastRunAt })],
+    ]);
+    const fetchImpl = makeFetch(kvData, async (url, init = {}) => {
+      if (init.method === "POST") return new Response(JSON.stringify({ id: "m1", probesCount: 3 }), { status: 202 });
+      return new Response(JSON.stringify(scenario.measurement), { status: 200 });
+    });
+    const result = await runChinaProbe({
+      kv: KV,
+      fetchImpl,
+      now: new Date("2026-12-07T12:00:00.000Z"),
+      budget: 60,
+      minGapMs: 0,
+    });
+    assert.equal(result.failed, true, `${scenario.name}: 测过目标但零条有效 entry 应判失败`);
+    assert.equal(result.failureReason, "zero-result", scenario.name);
+    assert.equal(result.results, 0, scenario.name);
+    assert.equal(result.createFailures, 0, scenario.name);
+    assert.equal(result.waitFailures, 0, scenario.name);
+    const state = JSON.parse(kvData.get("CN_PROBE_STATE"));
+    assert.equal(state.cursor, 1, `${scenario.name}: 零有效结果轮游标不推进`);
+    assert.equal(state.lastRunAt, oldLastRunAt, `${scenario.name}: 零有效结果轮不刷 lastRunAt`);
+    assert.equal(kvData.has("CN_PROBE_FEEDBACK"), false, `${scenario.name}: 零有效结果轮不写反馈`);
+  }
 });
 
 test("P-03: china-host 全失败时旧健康标 stale、checkedAt 不变、判 failed", async () => {

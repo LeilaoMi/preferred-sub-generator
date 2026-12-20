@@ -163,6 +163,18 @@ function buildVersionKey(now) {
   return `BEST_IPS_${now.toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z`;
 }
 
+// 回退轮的"上次成功时间"只能取旧 STATUS 里可解析的时间戳；都没有就留 null，
+// 不能拿本轮时间冒充成功（缺时间戳时旧池会被 /health 当成新鲜）（P-01 复审）
+function validTimestamp(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  if (String(value).trim() === "") return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function previousSuccessTimestamp(previousStatus) {
+  return validTimestamp(previousStatus?.lastSuccessfulRefreshAt) || validTimestamp(previousStatus?.updatedAt);
+}
+
 function buildVersionIndex(previousIndex, versionKey, versionRetention = DEFAULT_VERSION_RETENTION) {
   const existing = Array.isArray(previousIndex) ? previousIndex.filter((key) => typeof key === "string") : [];
   const versions = [versionKey, ...existing.filter((key) => key !== versionKey)];
@@ -359,20 +371,24 @@ export async function buildUpdatePayload({
   const verifiedAvailable = aggregated.filter((item) => item.edgeVerified).length;
   const protectedByPrevious = verifiedAvailable < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
-  // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键
-  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter((key) => typeof key === "string") : [];
-  const versionKey = protectedByPrevious && previousVersions.length ? previousVersions[0] : buildVersionKey(now);
-  const versionIndex = protectedByPrevious && previousVersions.length
+  // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键，
+  // 没有有效旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
+  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter((key) => typeof key === "string" && key) : [];
+  const versionKey = protectedByPrevious
+    ? (previousVersions[0] || null)
+    : buildVersionKey(now);
+  const versionIndex = protectedByPrevious
     ? { versions: [...previousVersions], expired: [] }
     : buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
+  const previousSuccessAt = previousSuccessTimestamp(previousStatus);
   const currentStatus = {
-    // 回退时 updatedAt 停在上次成功刷新时间，/status 新旧判定才能看出降级时长（P-01）
-    updatedAt: protectedByPrevious ? (previousStatus?.updatedAt || previousStatus?.lastSuccessfulRefreshAt || now.toISOString()) : now.toISOString(),
+    // 回退时 updatedAt 停在上次成功刷新时间（无可解析的旧时间戳时留 null），/status 新旧判定才能看出降级时长（P-01）
+    updatedAt: protectedByPrevious ? previousSuccessAt : now.toISOString(),
     available: bestIps.length,
     newAvailable: nextBestIps.length,
     verifiedAvailable,
     lastRawAvailable: nextBestIps.length,
-    lastSuccessfulRefreshAt: protectedByPrevious ? (previousStatus?.lastSuccessfulRefreshAt || null) : now.toISOString(),
+    lastSuccessfulRefreshAt: protectedByPrevious ? previousSuccessAt : now.toISOString(),
     consecutiveFallbacks: protectedByPrevious ? previousFallbackCount(previousStatus) + 1 : 0,
     sourceCount: remoteSources.length + 1,
     sourceMode: "cloudflare-edge",
@@ -396,9 +412,9 @@ export async function buildUpdatePayload({
     BEST_IPS: JSON.stringify(bestIps, null, 2),
     BEST_IPS_V6: JSON.stringify(v6Pool, null, 2),
     CN_PENDING_IPS: JSON.stringify(pendingCn),
-    [versionKey]: JSON.stringify(bestIps, null, 2),
+    ...(versionKey ? { [versionKey]: JSON.stringify(bestIps, null, 2) } : {}),
     BEST_IPS_LAST: JSON.stringify(bestIps, null, 2),
-    BEST_IPS_LATEST_VERSION: versionKey,
+    BEST_IPS_LATEST_VERSION: versionKey || "",
     BEST_IPS_VERSION_INDEX: JSON.stringify(versionIndex.versions, null, 2),
     BEST_IPS_EXPIRED_VERSIONS: JSON.stringify(versionIndex.expired, null, 2),
     // 回退轮不追加趋势：趋势只记真实刷新，降级副本不冲刷历史（P-01）

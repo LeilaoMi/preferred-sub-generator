@@ -429,7 +429,8 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
   if (phoneUrl) console.log(`手机实测新增 ${phone.length} 条`);
   // 零结果/限流轮次不算成功：不推进游标、不刷新 lastRunAt，CLI 以非 0 退出让班次标红（P-02/P-06）
   const quotaExhausted = remaining !== null && effectiveBudget === 0;
-  const zeroResult = targets.length > 0 && fresh.length === 0 && phone.length === 0 && (rateLimited || createFailures > 0 || waitFailures > 0);
+  // 创建/等待都"成功"但零条有效 entry（空 results、全是探针超时被忽略等）同样算零结果（P-02 复审）
+  const zeroResult = targets.length > 0 && fresh.length === 0 && phone.length === 0;
   const globalpingAllFailed = targets.length > 0 && fresh.length === 0 && createFailures > 0;
   const failed = quotaExhausted || rateLimited || zeroResult || globalpingAllFailed;
   const failureReason = quotaExhausted ? "quota-exhausted" : rateLimited ? "rate-limited" : globalpingAllFailed ? "all-create-failed" : zeroResult ? "zero-result" : null;
