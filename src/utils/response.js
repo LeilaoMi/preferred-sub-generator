@@ -73,6 +73,11 @@ export function unauthorizedResponse() {
 // 代价是新增查询参数时必须同步扩名单，否则不同取值会共用缓存——超名单的参数被忽略前请先 grep 处理器的 searchParams 读取面。
 export const PUBLIC_CACHE_PARAMS = ["n", "type", "net", "mode", "colo", "rank", "isp", "ip6", "wrap", "version"];
 
+// /sub 专属键名单：在全局名单上再加上节点模板参数（uuid/sni/host/path/port/security，处理器经
+// getNodeConfigFromUrl 实际读取——不同模板生成的正文不同，绝不能共键）。只给 /sub 用，不进全局名单：
+// /best 不读这些参数，留在全局名单只会让攻击者用随机 uuid 变参绕过 /best 的缓存。
+export const SUB_CACHE_PARAMS = [...PUBLIC_CACHE_PARAMS, "uuid", "sni", "host", "path", "port", "security"];
+
 export function publicCacheKey(request, { stripParams = ["t", "token"], extras = {}, keepParams = PUBLIC_CACHE_PARAMS } = {}) {
   const url = new URL(request.url);
   // 只按参数名稳定排序，重复参数的相对顺序原样保留：处理器用 searchParams.get() 取第一个值，

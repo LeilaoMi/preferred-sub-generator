@@ -1,6 +1,6 @@
 import { requireReadAuth } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
-import { jsonResponse, matchPublicEdgeCache, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
+import { PUBLIC_CACHE_PARAMS, jsonResponse, matchPublicEdgeCache, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { readBestIpVersions } from "./kv.js";
 
 const MAX_VERSIONS = 100;
@@ -13,15 +13,18 @@ export async function handleVersions(request, env) {
     if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
   }
 
-  const cacheKey = auth.public ? publicCacheKey(request) : null;
+  const url = new URL(request.url);
+  const requested = Number(url.searchParams.get("n") || 30);
+  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, MAX_VERSIONS) : 30;
+  // 缓存键用解析后的 limit 而非原始 n：非法 n（abc/-1）都回退 30、超限都截到 100，语义相同必须共键，
+  // 否则换个非法 n 值就能换新键绕缓存、反复读 KV 版本索引（复审 P-09）。
+  const cacheKey = auth.public
+    ? publicCacheKey(request, { keepParams: PUBLIC_CACHE_PARAMS.filter((name) => name !== "n"), extras: { __n: limit } })
+    : null;
   if (cacheKey) {
     const hit = await matchPublicEdgeCache(cacheKey);
     if (hit) return hit;
   }
-
-  const url = new URL(request.url);
-  const requested = Number(url.searchParams.get("n") || 30);
-  const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, MAX_VERSIONS) : 30;
   const versions = await readBestIpVersions(env.SUB_KV);
 
   const response = jsonResponse({ versions: versions.slice(0, limit), total: versions.length }, 200, auth.public ? { "Cache-Control": "public, max-age=60" } : { "Cache-Control": "private, no-store" });

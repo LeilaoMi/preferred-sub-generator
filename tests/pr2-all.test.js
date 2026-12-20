@@ -6,7 +6,8 @@ import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import { handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_HASH_SALT_KEY, insertFeedback } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
-import { PUBLIC_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
+import { handleVersions } from "../src/api/versions.js";
+import { PUBLIC_CACHE_PARAMS, SUB_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
 import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 // PR2 all 单回归（Issue #7）：P-12 D1 原子计数、P-33 盐只读不铸、P-09 缓存键白名单、
@@ -50,12 +51,20 @@ function createSetupD1({ throwOnRead = false } = {}) {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO setup_failures")) {
+              if (sql.includes("SELECT ? WHERE")) {
+                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
+                if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
+              }
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
             }
-            if (sql.startsWith("DELETE FROM setup_failures WHERE at <")) {
+            if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
+              const twoSided = sql.includes("(at > 0 AND at < ?)");
               for (let i = rows.length - 1; i >= 0; i -= 1) {
-                if (rows[i].at < args[0]) rows.splice(i, 1);
+                const hit = twoSided
+                  ? (rows[i].at > 0 && rows[i].at < args[0]) || (rows[i].at < 0 && rows[i].at > args[1])
+                  : rows[i].at < args[0];
+                if (hit) rows.splice(i, 1);
               }
               return { success: true, meta: { changes: 1 } };
             }
@@ -66,7 +75,7 @@ function createSetupD1({ throwOnRead = false } = {}) {
               if (throwOnRead) throw new Error("d1 read boom");
               const [since, limit] = args;
               const results = rows
-                .filter((r) => r.at > since)
+                .filter((r) => r.at > since && r.at > 0)
                 .sort((a, b) => b.at - a.at)
                 .slice(0, limit)
                 .map((r) => ({ at: r.at }));
@@ -316,4 +325,133 @@ test("P-11 all: concurrent estimate-guarded inserts never exceed the cap", async
   assert.deepEqual(results, Array(8).fill("d1"));
   assert.ok(env._rows.length <= 5000);
   assert.ok(env._maxObserved() <= 5000, `never exceeded the cap (observed max ${env._maxObserved()})`);
+});
+
+test("P-12 r4: correct code holding a stale pre-lock snapshot is refused at the atomic gate (Cue repro)", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-gate-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-gate-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await isoA.handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
+  }
+  assert.equal(fake._rows.length, 4);
+  // 拦下正确码请求的那次锁定判定 SELECT：快照按 4 行截获后冻结，等第 5 行落库后才放行返回。
+  let releaseSelect;
+  let selectHeld = false;
+  let consumed = false;
+  const hold = new Promise((resolve) => { releaseSelect = resolve; });
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.startsWith("SELECT at FROM setup_failures")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: bound.run,
+          all: async () => {
+            const snap = await bound.all();
+            if (!consumed) {
+              consumed = true;
+              selectHeld = true;
+              await hold;
+            }
+            return snap;
+          },
+        };
+      },
+    };
+  };
+  const correctPromise = isoB.handleAdminSetupPost(setupPost(CODE), env);
+  for (let i = 0; i < 100 && !selectHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
+  try {
+    assert.ok(selectHeld, "the correct-code request should be holding its pre-lock snapshot");
+    const fifth = await isoA.handleAdminSetupPost(setupPost("wrong-code"), env);
+    assert.equal(fifth.status, 429, "the 5th wrong code lands and locks while the correct code is in flight");
+  } finally {
+    releaseSelect();
+  }
+  const correctRes = await correctPromise;
+  assert.equal(correctRes.status, 429, "correct code must be refused once the lock landed before its gate");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token may be written");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5);
+});
+
+test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {
+  for (const name of ["uuid", "sni", "host", "path", "port", "security"]) {
+    assert.ok(SUB_CACHE_PARAMS.includes(name), `${name} must separate /sub cache keys`);
+    assert.ok(!PUBLIC_CACHE_PARAMS.includes(name), `${name} must stay out of the global list`);
+  }
+  const key = (url, opts) => publicCacheKey(new Request(url), opts).url;
+  assert.equal(key("https://example.com/best?uuid=a"), key("https://example.com/best?uuid=b"));
+  assert.notEqual(
+    key("https://example.com/sub?uuid=a&host=h1", { keepParams: SUB_CACHE_PARAMS }),
+    key("https://example.com/sub?uuid=a&host=h2", { keepParams: SUB_CACHE_PARAMS }),
+  );
+});
+
+test("P-09 r4: /sub responses with different uuid/host templates never share a cached body", async () => {
+  resetRateLimit();
+  const fake = installFakeCaches();
+  try {
+    const kv = createMapKv({
+      BEST_IPS: JSON.stringify([{ address: "1.1.1.1", port: 443, colo: "SIN", name: "seed-node" }]),
+    });
+    const env = { SUB_KV: kv };
+    const uuidA = "11111111-1111-4111-8111-111111111111";
+    const uuidB = "22222222-2222-4222-8222-222222222222";
+    const plain = (body) => (body.includes("vless://") ? body : Buffer.from(body, "base64").toString("utf8"));
+    const req = (uuid, host) => new Request(`https://example.com/sub?n=1&uuid=${uuid}&host=${host}&sni=${host}&path=%2Fwp`, {
+      headers: { "cf-connecting-ip": uniqueIp("203.0.113"), "user-agent": "curl/8.0" },
+    });
+    const resA = await handleSub(req(uuidA, "a.example.org"), env);
+    assert.equal(resA.status, 200);
+    const bodyA = plain(await resA.text());
+    const resB = await handleSub(req(uuidB, "b.example.org"), env);
+    assert.equal(resB.status, 200);
+    const bodyB = plain(await resB.text());
+    assert.ok(bodyA.includes(uuidA) && !bodyA.includes(uuidB), "A gets its own template");
+    assert.ok(bodyB.includes(uuidB) && !bodyB.includes(uuidA), "B must never receive A's cached body");
+    assert.equal(fake.store.size, 2);
+    const resA2 = await handleSub(new Request(`https://example.com/sub?n=1&junk=zzz&uuid=${uuidA}&host=a.example.org&sni=a.example.org&path=%2Fwp`, {
+      headers: { "cf-connecting-ip": uniqueIp("203.0.113"), "user-agent": "curl/8.0" },
+    }), env);
+    assert.equal(plain(await resA2.text()), bodyA, "same template plus junk still hits the same entry");
+    assert.equal(fake.store.size, 2, "junk params mint no extra entry");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("P-09 r4: /versions cache key uses the resolved limit; invalid n variants share one entry", async () => {
+  resetRateLimit();
+  const fake = installFakeCaches();
+  try {
+    const kv = createMapKv({
+      BEST_IPS_VERSION_INDEX: JSON.stringify(["BEST_IPS_20261220T000000Z", "BEST_IPS_20261219T000000Z"]),
+    });
+    const env = { SUB_KV: kv };
+    const req = (n) => new Request(`https://example.com/versions?n=${n}`, {
+      headers: { "cf-connecting-ip": uniqueIp("203.0.113"), "user-agent": "curl/8.0" },
+    });
+    const first = await handleVersions(req("abc"), env);
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    assert.equal(fake.store.size, 1);
+    kv._data.set("BEST_IPS_VERSION_INDEX", JSON.stringify(["BEST_IPS_CHANGED"]));
+    const second = await handleVersions(req("-5"), env);
+    assert.equal(second.status, 200);
+    assert.equal(await second.text(), firstBody, "invalid n variants resolve to the same limit and share the entry");
+    assert.equal(fake.store.size, 1);
+    const third = await handleVersions(req("1"), env);
+    assert.equal(third.status, 200);
+    assert.notEqual(await third.text(), firstBody, "a different resolved limit must miss the cache");
+    assert.equal(fake.store.size, 2);
+  } finally {
+    fake.restore();
+  }
 });

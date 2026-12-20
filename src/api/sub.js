@@ -7,7 +7,7 @@ import { generateLoonSubscription } from "../generator/loon.js";
 import { generateStashSubscription } from "../generator/stash.js";
 import { requireReadAuth } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
-import { cachedTextResponse, jsonResponse, matchPublicEdgeCache, privateTextResponse, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
+import { SUB_CACHE_PARAMS, cachedTextResponse, jsonResponse, matchPublicEdgeCache, privateTextResponse, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { formatEdgeNodeName } from "../utils/colo.js";
 import { loadIpScores, normalizeIsp } from "./ip-feedback.js";
 import { applySnapshotFallback, CN_COMMUNITY_KEY, CN_VERIFIED_KEY, readSnapshot, snapshotList } from "./cn-verified.js";
@@ -173,6 +173,7 @@ export async function handleSub(request, env) {
       if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
       const cacheKey = publicCacheKey(request, {
         extras: { __type: resolveSubType(url, request), __cfcolo: String(request.cf?.colo || "") },
+        keepParams: SUB_CACHE_PARAMS,
       });
       const hit = await matchPublicEdgeCache(cacheKey);
       if (hit) return hit;

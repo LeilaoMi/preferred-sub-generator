@@ -83,7 +83,11 @@ export async function ensureHashSalt({ account, token, kvId, fetchImpl = fetch }
   // 回读确认（KV 传播后应读到刚写入的值）；读不到时明确标记未确认，调用方告警——
   // 运行时 feedback 会在无共享盐时拒绝（503），不会拿未确认的盐落库。
   for (let i = 0; i < 3; i += 1) {
-    if ((await read()) === generated) return { provisioned: true, created: true, confirmed: true };
+    const current = await read();
+    if (current === generated) return { provisioned: true, created: true, confirmed: true };
+    // 并发预置时后写者胜出：回读到的是另一把可用盐就采纳它（KV 现值唯一，运行侧以现值为准），
+    // 不再拿「不是我写的那把」当未确认误报——仍在写者之间可能短暂双盐的窗口由运行侧短 TTL 回读收敛。
+    if (current.length >= 16) return { provisioned: true, created: true, confirmed: true, adopted: true };
   }
   return { provisioned: false, created: true, confirmed: false };
 }

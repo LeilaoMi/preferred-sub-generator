@@ -25,8 +25,10 @@ function setupCodeOk(env, candidate) {
 }
 
 // P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。15 分钟窗口内错 5 次锁 15 分钟，
-// 计数后端两档：绑了 SPEED_DB（D1）时用 setup_failures 追加行计数——每条错误尝试是一个独立行、
-// 单条 INSERT 语义原子，跨 isolate 并发写入不会互相覆盖丢计数，第 5 行落库后锁定成立（硬保证）；
+// 计数后端两档：绑了 SPEED_DB（D1）时用 setup_failures 追加行 + 单语句条件 INSERT 门控——
+// 错误尝试只有窗口内失败行 <5 时才落行（第 5 行落库即锁定），正确码发 token 前也须先以条件
+// INSERT 占位（负值 at 行，不计失败数）：锁已成立时占位落不进、直接 429 且不落 token。
+// 单语句在 D1/SQLite 内原子执行，「判失败数 <5」与「本行落库」不可分割，跨 isolate 并发也不丢数（硬保证）；
 // 没绑 D1 时回退 KV 双轨：单键状态（快路径）+ 追加式尝试日志（每条独立键），判定取单键状态、
 // failures 信号与日志条数的最大值；同 isolate 临界区用串行锁，失败写后复查并把日志推导的锁回写单键。
 // 残余只存在于 KV 回退档：KV 读取/列表最终一致可延迟约 60 秒，且对顺序请求同样成立——每个传播
@@ -194,8 +196,11 @@ async function clearSetupAttempts(env) {
 }
 
 // ---- P-12 all 单：D1 原子计数档（绑 SPEED_DB 时优先）----
-// setup_failures 只追加不覆盖：INSERT 是单语句，两个 isolate 同时写各落一行，计数永不因覆盖丢失。
-// 锁定判定＝窗口内最近 5 行里最老一行的时间 + 锁时长（第 5 次错误的时刻起锁）。
+// setup_failures 只追加不覆盖。锁定判定＝窗口内最近 5 条失败行里最老一行的时间 + 锁时长
+// （第 5 次错误的时刻起锁）。追加必须用单语句条件 INSERT 门控（见 d1ConditionalAppend）：
+// 「先 SELECT 判 <5、再单独 INSERT」在跨 isolate 并发下不是原子的——两个 isolate 都读到 4 条时
+// 可双双继续（错码多放一次、正确码在锁成立后仍落 token），复审（Cue）已在受控 mock 中复现。
+// 条件语句把判定与落行压进同一语句原子完成，后到者必然看到先落库的行。
 const SETUP_D1_SCHEMA = [
   "CREATE TABLE IF NOT EXISTS setup_failures (at INTEGER NOT NULL)",
   "CREATE INDEX IF NOT EXISTS idx_setup_failures_at ON setup_failures (at)",
@@ -206,7 +211,7 @@ async function d1SetupBlockedUntil(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   let rows;
   try {
-    rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at > ? ORDER BY at DESC LIMIT ?")
+    rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at > ? AND at > 0 ORDER BY at DESC LIMIT ?")
       .bind(now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).all();
   } catch (error) {
     throw setupAttemptsUnavailable(error);
@@ -216,20 +221,54 @@ async function d1SetupBlockedUntil(env, now) {
   return Math.min(...times) + SETUP_LOCK_MS;
 }
 
-async function d1RecordSetupFailure(env, now) {
-  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+// 单语句条件追加：失败数＝窗口内正值 at 行数；计数判定与本行写入在同一语句内原子完成。
+// 正值 at＝错误尝试；负值 at＝正确码占位行（-now，只参与本次门控、不计失败数，成功清表时一并删）。
+async function d1ConditionalAppend(env, atValue, now) {
+  const result = await env.SPEED_DB.prepare(
+    "INSERT INTO setup_failures(at) SELECT ? WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?",
+  ).bind(atValue, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).run();
+  return Number(result?.meta?.changes || 0);
+}
+
+async function d1PruneSetupRows(env, now) {
+  // 只删过期行：正值行删窗口+锁时长之外，负值占位行删其时刻（-at）在窗口+锁时长之外的行。
+  // 清理失败不影响安全性（锁定判定只看窗口内行数），仅留痕。
   try {
-    await env.SPEED_DB.prepare("INSERT INTO setup_failures(at) VALUES(?)").bind(now).run();
-  } catch (error) {
-    throw setupAttemptsUnavailable(error);
-  }
-  // 顺手清窗口+锁时长之外的旧行（走 at 索引，只删过期行）；清理失败不影响安全性，仅留痕。
-  try {
-    await env.SPEED_DB.prepare("DELETE FROM setup_failures WHERE at < ?").bind(now - SETUP_WINDOW_MS - SETUP_LOCK_MS).run();
+    await env.SPEED_DB.prepare("DELETE FROM setup_failures WHERE (at > 0 AND at < ?) OR (at < 0 AND at > ?)")
+      .bind(now - SETUP_WINDOW_MS - SETUP_LOCK_MS, -(now - SETUP_WINDOW_MS - SETUP_LOCK_MS)).run();
   } catch (error) {
     console.warn(`setup failures cleanup failed: ${error?.message || error}`);
   }
-  return d1SetupBlockedUntil(env, now);
+}
+
+async function d1RecordSetupFailure(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  let changes;
+  try {
+    changes = await d1ConditionalAppend(env, now, now);
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+  await d1PruneSetupRows(env, now);
+  const blockedUntil = await d1SetupBlockedUntil(env, now);
+  if (changes === 0 && blockedUntil <= now) return now + 1000;
+  return blockedUntil;
+}
+
+// 正确码发 token 前的原子占位：与错误落行共用同一条件语句——锁已成立（窗口内失败 ≥5）时占位落不进，
+// 本次正确码必须拒绝，即便它在读锁定判定时还读到旧快照、锁在之后才由第 5 次错误落库成立。
+async function d1ClaimCorrectAttempt(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  let changes;
+  try {
+    changes = await d1ConditionalAppend(env, -now, now);
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+  await d1PruneSetupRows(env, now);
+  if (changes > 0) return { claimed: true, blockedUntil: 0 };
+  const blockedUntil = await d1SetupBlockedUntil(env, now);
+  return { claimed: false, blockedUntil: blockedUntil > now ? blockedUntil : now + 1000 };
 }
 
 async function d1ClearSetupAttempts(env) {
@@ -338,6 +377,12 @@ export async function handleAdminSetupPost(request, env) {
       // 故障即拒绝：成功路径也先清尝试日志、确认尝试状态可写，任一步失败就 503 且不落 token
       // （日志先于 token 清理，失败时尝试状态原样保留，重试即可，不会出现正确码被误记为新一轮计数）。
       if (useD1Attempts) {
+        // 原子占位门控：读判定时锁未成立、但第 5 次错误已在此前落库的正确码同样在此被拒，不落 token。
+        const claim = await d1ClaimCorrectAttempt(env, now);
+        if (!claim.claimed) {
+          const retryAfter = Math.ceil((claim.blockedUntil - now) / 1000);
+          return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+        }
         await d1ClearSetupAttempts(env);
       } else {
         await clearSetupAttemptLog(env);

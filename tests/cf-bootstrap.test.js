@@ -82,3 +82,17 @@ test("ensureHashSalt：id 非 32 位十六进制时拒绝且不发请求；合�
   );
   assert.equal(badCalls, 0, "格式无效不得发请求");
 });
+
+test("ensureHashSalt：回读到并发预置的另一把可用盐时采纳（不误报未确认）", async () => {
+  const winner = "12345678-1234-4234-8234-123456789abc";
+  let reads = 0;
+  const fetchImpl = async (url, opts = {}) => {
+    if (opts.method === "PUT") return new Response("", { status: 200 });
+    reads += 1;
+    return reads === 1 ? new Response("", { status: 404 }) : new Response(winner, { status: 200 });
+  };
+  const out = await ensureHashSalt({ account: "a".repeat(32), token: "t", kvId: "b".repeat(32), fetchImpl });
+  assert.equal(out.provisioned, true);
+  assert.equal(out.confirmed, true);
+  assert.equal(out.adopted, true);
+});
