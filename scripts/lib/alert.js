@@ -11,6 +11,8 @@ function toNumber(value, fallback) {
 }
 
 function optionNumber(value, fallback) {
+  // 空串（GitHub 未设变量注入）不得变成 0：Number("")===0 会把默认阈值清零（P-05）
+  if (value === undefined || value === null || (typeof value === "string" && value.trim() === "")) return fallback;
   const parsed = Number(value);
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }

@@ -33,12 +33,14 @@ export async function handleStatus(request, env) {
     showHosts = false;
   }
   const status = await readStatus(env.SUB_KV);
+  const now = Date.parse(env.STATUS_NOW || "") || Date.now();
   let cnProbe = null;
   try {
     const raw = await env.SUB_KV?.get?.("CN_PROBE_STATE");
     if (raw) {
       const parsed = JSON.parse(raw);
-      cnProbe = { lastRunAt: parsed.lastRunAt || null, tested: parsed.tested ?? null, results: parsed.results ?? null, ok: parsed.ok ?? null, rateLimited: Boolean(parsed.rateLimited), verified: parsed.verified ?? null, publicVerified: Boolean(parsed.publicVerified) };
+      const probeAge = ageMs(parsed.lastRunAt, now);
+      cnProbe = { lastRunAt: parsed.lastRunAt || null, ageSeconds: probeAge === null ? null : Math.round(probeAge / 1000), stale: probeAge === null || probeAge > STALE_MS, unhealthy: probeAge !== null && probeAge > UNHEALTHY_MS, failed: Boolean(parsed.failed), failureReason: parsed.failureReason || null, tested: parsed.tested ?? null, results: parsed.results ?? null, ok: parsed.ok ?? null, rateLimited: Boolean(parsed.rateLimited), verified: parsed.verified ?? null, publicVerified: Boolean(parsed.publicVerified) };
     }
   } catch {
     cnProbe = null;
@@ -48,8 +50,15 @@ export async function handleStatus(request, env) {
   try {
     const health = await readHostHealth(env.SUB_KV);
     if (health) {
+      const hostAge = ageMs(health.checkedAt, now);
       cnHosts = {
         checkedAt: health.checkedAt || null,
+        ageSeconds: hostAge === null ? null : Math.round(hostAge / 1000),
+        expired: hostAge === null ? Boolean(health.checkedAt) : hostAge > STALE_MS,
+        unhealthy: hostAge !== null && hostAge > UNHEALTHY_MS,
+        dataStale: Boolean(health.stale),
+        lastAttemptAt: health.lastAttemptAt || null,
+        lastError: health.lastError || null,
         rotate: Boolean(health.config?.rotate),
         hosts: summarizeHostHealth(health, health.config?.hosts || null).map((item) => ({
           host: showHosts ? item.host : maskHost(item.host),
@@ -63,13 +72,28 @@ export async function handleStatus(request, env) {
   } catch {
     cnHosts = null;
   }
+  // 源健康汇总（只给计数，不回显源名/地址：源名可能是完整 URL）（P-16）
+  let sources = null;
+  try {
+    const rawHealth = await env.SUB_KV?.get?.("SOURCE_HEALTH");
+    if (rawHealth) {
+      const list = JSON.parse(rawHealth);
+      if (Array.isArray(list)) {
+        const failedCount = list.filter((s) => !s || s.ok !== true).length;
+        sources = { total: list.length, ok: list.length - failedCount, failed: failedCount };
+      }
+    }
+  } catch {
+    sources = null;
+  }
   const fallbackActive = Boolean(status.protectedByPrevious);
   const lastError = status.lastError || null;
-  const now = Date.parse(env.STATUS_NOW || "") || Date.now();
   const age = ageMs(status.updatedAt, now);
   const stale = age !== null && age > STALE_MS;
   const unhealthy = age !== null && age > UNHEALTHY_MS;
-  const semanticStatus = lastError ? (fallbackActive ? "fallback" : "error") : unhealthy ? "unhealthy" : stale ? "stale" : "ok";
+  // STATUS 缺失/不可解析时不得报 ok（P-37）：age 为 null 即按 missing 处理
+  const statusMissing = age === null;
+  const semanticStatus = statusMissing ? "missing" : lastError ? (fallbackActive ? "fallback" : "error") : unhealthy ? "unhealthy" : stale ? "stale" : "ok";
 
   return jsonResponse({
     updatedAt: status.updatedAt || null,
@@ -79,7 +103,8 @@ export async function handleStatus(request, env) {
     checked: status.checked || 0,
     fallbackActive,
     lastError,
-    stale,
+    stale: stale || statusMissing,
+    missing: statusMissing,
     unhealthy,
     ageSeconds: age === null ? null : Math.round(age / 1000),
     speedtestLocation: status.speedtestLocation || null,
@@ -90,5 +115,6 @@ export async function handleStatus(request, env) {
     // 国内三网自动实测（china-probe.yml）最近一轮概况
     cnProbe,
     cnHosts,
+    sources,
   });
 }

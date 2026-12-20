@@ -355,14 +355,22 @@ export async function buildUpdatePayload({
       pendingCn.push({ address: candidate.address, port, ports: [port], name: `待验证 ${candidate.address}`, latency: null, speed: null, colo: "", edgeVerified: false, source: candidate.source, pendingCn: true });
     }
   }
-  const protectedByPrevious = nextBestIps.length < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
+  // 覆盖阈值只数过审条目：未过审手动条目（edgeVerified=false）凑数不得顶替旧池（P-07）
+  const verifiedAvailable = aggregated.filter((item) => item.edgeVerified).length;
+  const protectedByPrevious = verifiedAvailable < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
-  const versionKey = buildVersionKey(now);
-  const versionIndex = buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
+  // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键
+  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter((key) => typeof key === "string") : [];
+  const versionKey = protectedByPrevious && previousVersions.length ? previousVersions[0] : buildVersionKey(now);
+  const versionIndex = protectedByPrevious && previousVersions.length
+    ? { versions: [...previousVersions], expired: [] }
+    : buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
   const currentStatus = {
-    updatedAt: now.toISOString(),
+    // 回退时 updatedAt 停在上次成功刷新时间，/status 新旧判定才能看出降级时长（P-01）
+    updatedAt: protectedByPrevious ? (previousStatus?.updatedAt || previousStatus?.lastSuccessfulRefreshAt || now.toISOString()) : now.toISOString(),
     available: bestIps.length,
     newAvailable: nextBestIps.length,
+    verifiedAvailable,
     lastRawAvailable: nextBestIps.length,
     lastSuccessfulRefreshAt: protectedByPrevious ? (previousStatus?.lastSuccessfulRefreshAt || null) : now.toISOString(),
     consecutiveFallbacks: protectedByPrevious ? previousFallbackCount(previousStatus) + 1 : 0,
@@ -393,9 +401,11 @@ export async function buildUpdatePayload({
     BEST_IPS_LATEST_VERSION: versionKey,
     BEST_IPS_VERSION_INDEX: JSON.stringify(versionIndex.versions, null, 2),
     BEST_IPS_EXPIRED_VERSIONS: JSON.stringify(versionIndex.expired, null, 2),
-    BEST_IPS_TREND: JSON.stringify(buildTrendHistory(previousTrend, currentStatus, now), null, 2),
+    // 回退轮不追加趋势：趋势只记真实刷新，降级副本不冲刷历史（P-01）
+    BEST_IPS_TREND: JSON.stringify(protectedByPrevious ? (Array.isArray(previousTrend) ? previousTrend : []) : buildTrendHistory(previousTrend, currentStatus, now), null, 2),
     LAST_RUN_AT: now.toISOString(),
-    LAST_RUN_OK: String(bestIps.length > 0),
+    // 回退保留旧池不算本轮成功（P-01）
+    LAST_RUN_OK: String(!protectedByPrevious && nextBestIps.length > 0),
     LAST_RUN_AVAILABLE: String(bestIps.length),
     LAST_RUN_NEW_AVAILABLE: String(nextBestIps.length),
     STATUS: JSON.stringify(currentStatus, null, 2),
@@ -491,8 +501,11 @@ async function readPreviousAlertState() {
   }
 }
 
-function numberEnv(name) {
-  const value = Number(process.env[name]);
+export function numberEnv(name) {
+  const raw = process.env[name];
+  // GitHub 未设 vars 时注入空字符串：Number("")===0 会把告警阈值清零，必须当作未设（P-05）
+  if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+  const value = Number(raw);
   return Number.isFinite(value) ? value : undefined;
 }
 

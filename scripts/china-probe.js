@@ -367,7 +367,7 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
   const state = (await read(STATE_KEY)) || {};
   if (shouldSkipRun(state, now, minGapMs)) {
     console.log(`上一轮 ${state.lastRunAt} 距今不足 ${Math.round(minGapMs / 60000)} 分钟，本次跳过`);
-    return { skipped: true, tested: 0, results: 0, ok: 0, rateLimited: false, verified: null };
+    return { skipped: true, tested: 0, results: 0, ok: 0, rateLimited: false, failed: false, failureReason: null, verified: null };
   }
   const community = await fetchCommunityPool(communityUrl, { fetchImpl });
   if (community) {
@@ -390,6 +390,8 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
 
   const fresh = [];
   let rateLimited = false;
+  let createFailures = 0;
+  let waitFailures = 0;
   let index = 0;
   const at = now.toISOString();
   // 同一轮固定用同一批探针：第一次三网都有结果的测量 id 作为后续测量的 locations，
@@ -404,10 +406,10 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
         created = await createMeasurement(target, { fetchImpl, token });
       }
       if (created.rateLimited) { rateLimited = true; break; }
-      if (!created.id) { console.log(`  ${target.address} 创建失败 ${created.error}`); continue; }
+      if (!created.id) { createFailures += 1; console.log(`  ${target.address} 创建失败 ${created.error}`); continue; }
       if (!sticky && created.probesCount >= ISP_LOCATIONS.length) sticky = created.id;
       const result = await waitMeasurement(created.id, { fetchImpl });
-      if (!result) continue;
+      if (!result) { waitFailures += 1; continue; }
       for (const probeResult of result.results || []) {
         const entry = resultToEntry(target, probeResult, at, { landing });
         if (entry) fresh.push(entry);
@@ -425,6 +427,13 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
   if (kept.length !== previous.length) console.log(`清除 ${previous.length - kept.length} 条老记录（老版本手机 / 证明不了落地）`);
   const phone = dedupePhoneEntries(kept, dropUnprovenLanding(await fetchPhoneEntries(phoneUrl, { fetchImpl, now: now.getTime() }), landing));
   if (phoneUrl) console.log(`手机实测新增 ${phone.length} 条`);
+  // 零结果/限流轮次不算成功：不推进游标、不刷新 lastRunAt，CLI 以非 0 退出让班次标红（P-02/P-06）
+  const quotaExhausted = remaining !== null && effectiveBudget === 0;
+  const zeroResult = targets.length > 0 && fresh.length === 0 && phone.length === 0 && (rateLimited || createFailures > 0 || waitFailures > 0);
+  const globalpingAllFailed = targets.length > 0 && fresh.length === 0 && createFailures > 0;
+  const failed = quotaExhausted || rateLimited || zeroResult || globalpingAllFailed;
+  const failureReason = quotaExhausted ? "quota-exhausted" : rateLimited ? "rate-limited" : globalpingAllFailed ? "all-create-failed" : zeroResult ? "zero-result" : null;
+  if (failed) console.error(`本轮判定失败（${failureReason}）：测过 ${targets.length} 个、Globalping 结果 ${fresh.length} 条、创建失败 ${createFailures}、等待失败 ${waitFailures}，游标与 lastRunAt 不推进`);
   let verified = null;
   if (fresh.length > 0 || phone.length > 0 || kept.length !== previous.length) {
     const merged = mergeEntries(kept, [...fresh, ...phone], now.getTime());
@@ -433,8 +442,8 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
     verified = { all: snapshot.all.length, CT: snapshot.CT.length, CU: snapshot.CU.length, CM: snapshot.CM.length };
     console.log(`国内已验证快照：综合 ${verified.all} / 电信 ${verified.CT} / 联通 ${verified.CU} / 移动 ${verified.CM}`);
   }
-  await writeKvValue({ ...kv, key: STATE_KEY, value: JSON.stringify({ publicVerified, defaultIsp: ["CT", "CU", "CM"].includes(String(defaultIsp).toUpperCase()) ? String(defaultIsp).toUpperCase() : null, cursor: nextCursor, lastRunAt: at, tested: targets.length, results: fresh.length, ok: okCount, rateLimited, mode, landing: landing ? [...landing] : null, offLanding: offCount, verified: verified ?? state.verified ?? null, community: community ? community.all.length : null }), fetchImpl });
-  return { tested: targets.length, results: fresh.length, ok: okCount, rateLimited, verified };
+  await writeKvValue({ ...kv, key: STATE_KEY, value: JSON.stringify({ publicVerified, defaultIsp: ["CT", "CU", "CM"].includes(String(defaultIsp).toUpperCase()) ? String(defaultIsp).toUpperCase() : null, cursor: failed ? (Number(state.cursor) || 0) : nextCursor, lastRunAt: failed ? (state.lastRunAt || null) : at, tested: targets.length, results: fresh.length, ok: okCount, rateLimited, failed, failureReason, mode, landing: landing ? [...landing] : null, offLanding: offCount, verified: verified ?? state.verified ?? null, community: community ? community.all.length : null }), fetchImpl });
+  return { tested: targets.length, results: fresh.length, ok: okCount, rateLimited, failed, failureReason, createFailures, waitFailures, verified };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -462,7 +471,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const landing = resolveLanding(process.env);
   // 只有定时触发才看间隔；手动触发总是跑
   const minGapMs = process.env.GITHUB_EVENT_NAME === "schedule" ? readMinGapMs() : 0;
-  runChinaProbe({ kv, token, budget, communityUrl, publicVerified, defaultIsp, phoneUrl, mode, landing, minGapMs }).catch((error) => {
+  runChinaProbe({ kv, token, budget, communityUrl, publicVerified, defaultIsp, phoneUrl, mode, landing, minGapMs }).then((r) => {
+    if (r.failed) process.exitCode = 1;
+  }).catch((error) => {
     console.error(`失败: ${error.message}`);
     process.exitCode = 1;
   });
