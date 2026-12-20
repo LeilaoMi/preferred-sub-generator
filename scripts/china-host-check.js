@@ -51,14 +51,17 @@ export function httpResultToCheck(probeResult) {
   return { ...base, ok: false, error: `http-${code || "?"}` };
 }
 
-async function createHttp({ target, host, locations, fetchImpl, token }) {
+export async function createHttp({ target, host, locations, fetchImpl, token, port }) {
   const headers = gpHeaders(token, true);
   const request = { path: "/cdn-cgi/trace", method: "GET" };
   if (host) request.host = host;
+  // P-21: 组合测必须测目标实际端口，写回的 port 才是实测端口；域名体检不传 port 走 HTTPS 默认 443
+  const measurementOptions = { protocol: "HTTPS", request };
+  if (Number.isFinite(Number(port)) && Number(port) > 0) measurementOptions.port = Number(port);
   const response = await fetchImpl(API, {
     method: "POST",
     headers,
-    body: JSON.stringify({ type: "http", target, locations, measurementOptions: { protocol: "HTTPS", request } }),
+    body: JSON.stringify({ type: "http", target, locations, measurementOptions }),
   });
   if (response.status === 429) return { rateLimited: true };
   const data = await response.json().catch(() => ({}));
@@ -182,7 +185,7 @@ export async function runHostCheck({ kv, env = {}, fetchImpl = fetch, token = ""
   for (const target of targets) {
     if (rateLimited) break;
     for (const [host, isps] of Object.entries(groups)) {
-      const { checks, rateLimited: limited } = await measure({ target: target.address, host, locations: isps.map((isp) => ispLocation(isp, 1)), fetchImpl, token, pollMs });
+      const { checks, rateLimited: limited } = await measure({ target: target.address, host, port: target.port, locations: isps.map((isp) => ispLocation(isp, 1)), fetchImpl, token, pollMs });
       if (limited) { rateLimited = true; break; }
       for (const check of checks) {
         if (!isps.includes(check.isp) || check.ignore) continue;

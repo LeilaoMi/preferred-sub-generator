@@ -119,9 +119,10 @@ test("?isp=cu 分运营商订阅：只按联通实测排序", async () => {
 });
 
 test("实测过期时用国内快照兜底，不退回美国池顺序", async () => {
+  const freshAt = new Date().toISOString();
   const data = new Map([
     ["BEST_IPS", JSON.stringify([{ address: "10.0.0.9", port: 443 }])],
-    ["CN_VERIFIED", JSON.stringify({ updatedAt: "x", all: [{ address: "150.1.1.1", port: 443, rtt: 100, rank: 100 }], CT: [], CU: [{ address: "150.2.2.2", port: 443, rtt: 90, rank: 80 }], CM: [] })],
+    ["CN_VERIFIED", JSON.stringify({ updatedAt: freshAt, allAt: freshAt, CUAt: freshAt, all: [{ address: "150.1.1.1", port: 443, rtt: 100, rank: 100 }], CT: [], CU: [{ address: "150.2.2.2", port: 443, rtt: 90, rank: 80 }], CM: [] })],
   ]);
   const lines = await decode(await handleSub(edgeReq(), subEnv(data)));
   assert.match(lines[0], /@150\.1\.1\.1:/);
@@ -130,10 +131,11 @@ test("实测过期时用国内快照兜底，不退回美国池顺序", async ()
 });
 
 test("社区实测池排在自己的快照之后", async () => {
+  const freshAt = new Date().toISOString();
   const data = new Map([
     ["BEST_IPS", JSON.stringify([])],
-    ["CN_VERIFIED", JSON.stringify({ all: [{ address: "150.1.1.1", rtt: 150, rank: 160 }] })],
-    ["CN_COMMUNITY", JSON.stringify({ all: [{ address: "160.1.1.1", rtt: 50, rank: 40 }] })],
+    ["CN_VERIFIED", JSON.stringify({ updatedAt: freshAt, allAt: freshAt, all: [{ address: "150.1.1.1", rtt: 150, rank: 160 }] })],
+    ["CN_COMMUNITY", JSON.stringify({ updatedAt: freshAt, allAt: freshAt, all: [{ address: "160.1.1.1", rtt: 50, rank: 40 }] })],
   ]);
   const lines = await decode(await handleSub(edgeReq(), subEnv(data)));
   assert.match(lines[0], /@150\.1\.1\.1:/);

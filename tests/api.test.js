@@ -707,7 +707,8 @@ function edgeRequest() {
 }
 
 test("edgetunnel probe never gets a non-2xx response (falls back to CN snapshot)", async () => {
-  const snapshot = { updatedAt: Date.now(), all: [{ address: "104.16.1.1", port: 443, rtt: 80 }] };
+  const freshAt = new Date().toISOString();
+  const snapshot = { updatedAt: freshAt, allAt: freshAt, all: [{ address: "104.16.1.1", port: 443, rtt: 80 }] };
   const data = new Map([["BEST_IPS", "[]"], ["CN_VERIFIED", JSON.stringify(snapshot)]]);
   const env = { SUB_KV: { async get(key) { return data.get(key) || null; }, async put() {} } };
   const response = await handleSub(edgeRequest(), env);
@@ -716,10 +717,11 @@ test("edgetunnel probe never gets a non-2xx response (falls back to CN snapshot)
   assert.match(decoded, /@104\.16\.1\.1:443/);
 });
 
-test("edgetunnel probe survives a broken KV", async () => {
+test("edgetunnel probe with broken KV and no snapshot fails explicitly instead of 200 empty (P-19)", async () => {
   const env = { SUB_KV: { async get() { throw new Error("kv down"); }, async put() {} } };
   const response = await handleSub(edgeRequest(), env);
-  assert.equal(response.status, 200);
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /NO_AVAILABLE_NODES/);
 });
 
 test("TLS port filter runs before the node limit", async () => {

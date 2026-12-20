@@ -39,14 +39,10 @@ function normalizeAddress(value) {
 
 export function isIPv6(value) {
   const normalized = normalizeAddress(value);
-  // 最小修复：:::: 这类全空组不是合法 IPv6，之前仅凭字符集会放行。
-  // 完整严格校验不在本 PR 范围，仍以字符集 + 至少一位十六进制 + 不含连续三冒号为准。
-  return (
-    normalized.includes(":") &&
-    /[0-9a-fA-F]/.test(normalized) &&
-    /^[0-9a-fA-F:.]+$/.test(normalized) &&
-    !normalized.includes(":::")
-  );
+  // P-38: 严格校验——:: 压缩至多出现一次、每组 1-4 位十六进制、展开后恰好 8 组。
+  // 之前字符集 + 含冒号的宽松判断会放行 1:2:3 这类残缺串和 1g:: 这类伪十六进制。
+  if (!normalized.includes(":") || normalized.includes(".")) return false;
+  return ipv6ToBigInt(normalized) !== null;
 }
 
 function isIPv4(value) {
@@ -92,9 +88,9 @@ function groupsToBigInt(groups) {
   if (groups.length !== 8) return null;
   let result = 0n;
   for (const group of groups) {
-    const num = parseInt(group || "0", 16);
-    if (!Number.isFinite(num) || num < 0 || num > 0xffff) return null;
-    result = (result << 16n) | BigInt(num);
+    // 填充的 "0" 组才允许空；真实组必须是 1-4 位纯十六进制（parseInt 会把 "1g" 读成 1，必须先查）
+    if (!/^[0-9a-fA-F]{1,4}$/.test(group)) return null;
+    result = (result << 16n) | BigInt(parseInt(group, 16));
   }
   return result;
 }
@@ -102,7 +98,9 @@ function groupsToBigInt(groups) {
 function ipv6ToBigInt(value) {
   const normalized = normalizeAddress(value);
   if (normalized.includes("::")) {
-    const [head, tail] = normalized.split("::");
+    const parts = normalized.split("::");
+    if (parts.length !== 2) return null;
+    const [head, tail] = parts;
     const headGroups = head ? head.split(":") : [];
     const tailGroups = tail ? tail.split(":") : [];
     const fill = 8 - headGroups.length - tailGroups.length;
@@ -433,9 +431,22 @@ async function readLocalFile(path) {
 // 容错：单个坏文件只跳过并记进 skippedFiles，不拖垮整源；全部坏了才抛错（源记 ok:false）。
 // 目录不存在 → "dir missing"，目录里没有 .txt/.csv/.gz → "dir empty"。
 // source.dir / source.file 一律按仓库 ROOT 解析，不依赖 process.cwd()。
+// P-15: relay 目录是按日期累积的快照（如 2026-12-07.txt），以前全量重读、永久累积。
+// 只保留最近 N 份日期快照（source.keepSnapshots 或 RELAY_SNAPSHOT_KEEP，默认 3）；
+// 无日期文件（手工放的 a.csv 之类）不按日期裁剪，全部保留。被裁掉的文件名进 droppedFiles。
+export const DEFAULT_SNAPSHOT_KEEP = 3;
+
+export function retainedLocalFiles(names, keepCount = DEFAULT_SNAPSHOT_KEEP) {
+  const keep = Number.isFinite(Number(keepCount)) && Number(keepCount) > 0 ? Math.floor(Number(keepCount)) : DEFAULT_SNAPSHOT_KEEP;
+  const dated = names.filter((name) => /^\d{4}-\d{2}-\d{2}/.test(name)).sort().reverse();
+  const undated = names.filter((name) => !/^\d{4}-\d{2}-\d{2}/.test(name));
+  const kept = [...dated.slice(0, keep), ...undated].sort();
+  return { kept, dropped: names.filter((name) => !kept.includes(name)).sort() };
+}
+
 async function readLocalSource(source) {
   if (source.file) {
-    return { text: await readLocalFile(resolveLocalPath(source.file)), skippedFiles: [] };
+    return { text: await readLocalFile(resolveLocalPath(source.file)), skippedFiles: [], droppedFiles: [] };
   }
   const { readdir } = await import("node:fs/promises");
   const dir = resolveLocalPath(source.dir);
@@ -446,20 +457,22 @@ async function readLocalSource(source) {
     throw new Error(`dir missing: ${source.dir} (${error.message})`);
   }
   if (names.length === 0) throw new Error(`dir empty: ${source.dir}`);
+  const keepCount = source.keepSnapshots ?? process.env.RELAY_SNAPSHOT_KEEP;
+  const { kept, dropped: droppedFiles } = retainedLocalFiles(names, keepCount);
   const settled = await Promise.allSettled(
-    names.map((name) => readLocalFile(path.join(dir, name))),
+    kept.map((name) => readLocalFile(path.join(dir, name))),
   );
   const texts = [];
   const skippedFiles = [];
   for (let i = 0; i < settled.length; i += 1) {
     const entry = settled[i];
     if (entry.status === "fulfilled") texts.push(entry.value);
-    else skippedFiles.push({ file: names[i], error: entry.reason?.message || String(entry.reason) });
+    else skippedFiles.push({ file: kept[i], error: entry.reason?.message || String(entry.reason) });
   }
   if (texts.length === 0) {
     throw new Error(`all local files failed: ${skippedFiles.map((item) => `${item.file}: ${item.error}`).join("; ")}`);
   }
-  return { text: texts.join("\n"), skippedFiles };
+  return { text: texts.join("\n"), skippedFiles, droppedFiles };
 }
 
 async function fetchRemoteSource(source, { fetchImpl, maxSourceBytes }) {
@@ -477,6 +490,7 @@ async function fetchRemoteSource(source, { fetchImpl, maxSourceBytes }) {
     let body;
     let status = 200;
     let skippedFiles = [];
+    let droppedFiles = [];
     if (file) {
       // 仓库内文件或文件夹（如 sources/relay/fofa/，FOFA 导出的 CSV 直接传进去）
       if (typeof source.readFileImpl === "function") {
@@ -485,6 +499,7 @@ async function fetchRemoteSource(source, { fetchImpl, maxSourceBytes }) {
         const local = await readLocalSource(source);
         body = local.text;
         skippedFiles = local.skippedFiles;
+        droppedFiles = local.droppedFiles || [];
       }
     } else {
       // P0-1: 单源超时，挂掉的源不拖死整轮抓取；signal 透传给 fetchImpl，mock 忽略多余参数也不会炸
@@ -527,7 +542,7 @@ async function fetchRemoteSource(source, { fetchImpl, maxSourceBytes }) {
         candidates: parsed.length,
         ...(parsed.length ? {} : { error: "0 candidates" }),
         ms: Date.now() - startedAt,
-        ...(file ? { skippedFiles } : {}),
+        ...(file ? { skippedFiles, ...(droppedFiles.length ? { droppedFiles } : {}) } : {}),
         ...(sourceType === "scrape" ? { droppedIpv6 } : {}),
       },
       candidates: parsed,
@@ -614,12 +629,42 @@ export function ipv4InRanges(address, ranges) {
   });
 }
 
+// P-17: 私有/保留/不可路由的字面地址不能进探测池——污染源给出内网或保留段地址时，
+// 探测机就会去打非预期目标。域名候选不受影响（最终要经本机实测）。
+const NON_PUBLIC_IPV4_RANGES = [
+  "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+  "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16",
+  "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+].map(parseV4Cidr);
+
+function ipv6InPrefix(value, prefixBits, prefixValue) {
+  return (value >> BigInt(128 - prefixBits)) === (prefixValue >> BigInt(128 - prefixBits));
+}
+
+export function isNonPublicAddress(address) {
+  const value = String(address || "").trim();
+  if (isIPv4(value)) return ipv4InRanges(value, NON_PUBLIC_IPV4_RANGES);
+  // IPv4 写法的 v4-mapped（::ffff:1.2.3.4）：内嵌地址非公网同样拦（注意要在 isIPv6 前判，它带点号）
+  const mapped = value.match(/::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  if (mapped && isIPv4(mapped[1])) return ipv4InRanges(mapped[1], NON_PUBLIC_IPV4_RANGES);
+  if (!isIPv6(value)) return false;
+  const num = ipv6ToBigInt(value);
+  if (num === null) return false;
+  const GLOBAL_UNICAST = 0x2000n << 112n; // 2000::/3 之外（ULA/链路本地/多播/保留）一律不算公网单播
+  if (!ipv6InPrefix(num, 3, GLOBAL_UNICAST)) return true;
+  // 文档段 2001:db8::/32 与基准测试段 2001:2::/48 在全局单播内，单独拦
+  if (ipv6InPrefix(num, 32, 0x20010db8n << 96n)) return true;
+  if (ipv6InPrefix(num, 48, (0x2001n << 112n) | (2n << 96n))) return true;
+  return false;
+}
+
 export function filterEdgeCandidates(candidates, { cfOnlySources = new Set(), blacklist = DEFAULT_EDGE_BLACKLIST } = {}) {
   const cfRanges = CLOUDFLARE_IPV4_RANGES.map(parseV4Cidr);
   const black = blacklist.map(parseV4Cidr).filter(Boolean);
-  const dropped = { blacklisted: 0, notCloudflare: 0 };
+  const dropped = { blacklisted: 0, notCloudflare: 0, nonPublic: 0 };
   const kept = candidates.filter((candidate) => {
     const address = candidate?.address;
+    if (isNonPublicAddress(address)) { dropped.nonPublic += 1; return false; }
     if (!isIPv4(address)) return true;
     if (ipv4InRanges(address, black)) { dropped.blacklisted += 1; return false; }
     if (cfOnlySources.has(candidate.source) && !ipv4InRanges(address, cfRanges)) { dropped.notCloudflare += 1; return false; }

@@ -33,7 +33,16 @@ export async function handleBest(request, env) {
   const maxNodes = url.searchParams.get("rank") === "off" ? MAX_POOL_NODES : MAX_NODES;
   const limit = Number.isFinite(requested) && requested > 0 ? Math.min(requested, maxNodes) : 20;
   const version = url.searchParams.get("version") || "";
-  const allNodes = await readBestIpsVersion(env.SUB_KV, version);
+  let allNodes;
+  try {
+    allNodes = await readBestIpsVersion(env.SUB_KV, version);
+  } catch (error) {
+    // P-26: 非法 version 参数显式 400，不再拼任意键名读到别的快照或 500
+    if (error?.code === "INVALID_VERSION") {
+      return jsonResponse({ ok: false, code: "INVALID_VERSION", error: "Invalid version", message: "version must be a timestamp version id, BEST_IPS_<version>, or last" }, 400);
+    }
+    throw error;
+  }
 
   const rawColo = url.searchParams.get("colo");
   const { requested: requestedColos, colos } = parseColoFilter(rawColo, request);

@@ -143,12 +143,11 @@ test("check candidates sorts by latency, expands ports and keeps colo", async ()
   assert.equal(result[0].edgeVerified, true);
 });
 
-test("check candidates sorts by speed descending when bandwidth data present", async () => {
-  // 模拟国内场景：延迟低但带宽低的节点 应排在 延迟高但带宽高的节点 之后
+test("check candidates sorts by latency ascending; self-reported speed does not decide order (P-23)", async () => {
   const candidates = [
-    { address: "low-latency", port: 443, speed: 3.2 },   // 低带宽
-    { address: "high-bandwidth", port: 443, speed: 11.6 }, // 高带宽
-    { address: "no-speed", port: 443 },                   // 无带宽数据
+    { address: "low-latency", port: 443, speed: 3.2 },     // 低延迟、低带宽
+    { address: "high-bandwidth", port: 443, speed: 11.6 }, // 高延迟、高自报带宽
+    { address: "no-speed", port: 443 },                    // 无带宽数据
   ];
   const result = await checkCandidates(candidates, [443], {
     checkOne: async (address) => ({
@@ -158,9 +157,10 @@ test("check candidates sorts by speed descending when bandwidth data present", a
     }),
   });
 
-  // 高带宽排第一，低带宽第二，无带宽排最后
-  assert.deepEqual(result.map((item) => item.address), ["high-bandwidth", "low-latency", "no-speed"]);
-  assert.equal(result[0].speed, 11.6);
+  // P-23：第三方自报 speed 只作展示字段，不决定入池顺序；探测延迟升序决定顺序
+  assert.deepEqual(result.map((item) => item.address), ["low-latency", "no-speed", "high-bandwidth"]);
+  assert.equal(result[0].speed, 3.2);
+  assert.equal(result[2].speed, 11.6);
 });
 
 test("check candidates falls back to latency when no speed data", async () => {
@@ -614,7 +614,8 @@ test("cfOnly 源只保留 Cloudflare 官方段 IPv4，域名保留，黑名单�
     blacklist: ["172.64.9.0/24"],
   });
   assert.deepEqual(candidates.map((c) => c.address), ["104.16.1.1", "cf.example.com", "150.230.206.131"]);
-  assert.deepEqual(dropped, { blacklisted: 1, notCloudflare: 1 });
+  // P-17 后 dropped 多了 nonPublic 计数；172.64.9.9 是公网 CF 段（不在 172.16/12 内），仍按黑名单计数
+  assert.deepEqual(dropped, { blacklisted: 1, notCloudflare: 1, nonPublic: 0 });
 });
 
 test("手动置顶条目扫描不过审也保留在池里", async () => {

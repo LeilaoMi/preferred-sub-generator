@@ -1,9 +1,12 @@
 name: Deploy to Cloudflare Pages
 
-# Push to main = release: publish the site (public/ + functions/) to the
-# preferred-sub-generator Pages project on the cf1 account.
+# 发布口径（P-31）：push 到 main 只触发 CI；CI 在 main 上成功完成后本工作流才部署，
+# 不再 push 即发、也不等 CI。workflow_dispatch 保留为人工逃生口
+#（从任意分支触发也只部署 main，见下方 ref: main）。
 on:
-  push:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
     branches: ["main"]
   workflow_dispatch:
 
@@ -16,6 +19,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -43,7 +47,8 @@ jobs:
           SUB_PUBLIC: ${{ vars.SUB_PUBLIC }}
 
       - name: Deploy to Cloudflare Pages
-        run: npx -y wrangler@4 pages deploy public --project-name="$PAGES_PROJECT" --branch=main
+        # P-31: 精确版本锁定，不用浮动 @4（4.176.0 为本次核查时的 4.x 最新版）
+        run: npx -y wrangler@4.176.0 pages deploy public --project-name="$PAGES_PROJECT" --branch=main
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN || secrets.CLOUDFLARE_API_TOKEN_2 }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

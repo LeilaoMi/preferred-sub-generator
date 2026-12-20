@@ -37,6 +37,16 @@ jobs:
         run: |
           SRC=cf-termux-pick/best-ips.txt
           DST=sources/edge/manual.txt
+          # P-08: cf-termux-pick 长期停更时 manual.txt 同步的是旧快照——只告警不阻断，同步行为照旧
+          if [ -s "$SRC" ]; then
+            COMMIT_TS=$(git -c safe.directory="$PWD/cf-termux-pick" -C cf-termux-pick log -1 --format=%ct 2>/dev/null || echo "")
+            if [ -n "$COMMIT_TS" ]; then
+              AGE_DAYS=$(( ( $(date +%s) - COMMIT_TS ) / 86400 ))
+              if [ "$AGE_DAYS" -gt 14 ]; then
+                echo "::warning::cf-termux-pick best-ips.txt 已 ${AGE_DAYS} 天没有新提交（阈值 14 天），本次同步的是陈旧快照，请确认该仓库是否已停更"
+              fi
+            fi
+          fi
           if [ -s "$SRC" ] && grep -qvE '^\s*(#|$)' "$SRC"; then
             # 保留 manual.txt 开头的注释说明，只替换 IP 部分
             grep -E '^\s*#' "$DST" > /tmp/manual.txt || true

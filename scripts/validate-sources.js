@@ -13,13 +13,13 @@ function stripRemark(line) {
 
 export function validateManualSource(text) {
   const issues = [];
+  // P-38: 行号按原文件行号报（过滤注释/空行后计数会错位，对照文件找不到行）
   const entries = text
     .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter((line) => line && !line.startsWith("#"));
+    .map((line, index) => ({ line: line.trim(), lineNumber: index + 1 }))
+    .filter((entry) => entry.line && !entry.line.startsWith("#"));
 
-  entries.forEach((line, index) => {
-    const lineNumber = index + 1;
+  entries.forEach(({ line, lineNumber }) => {
     if (FORBIDDEN.test(line)) {
       issues.push(`第 ${lineNumber} 行疑似混入非 Cloudflare Edge 源：${line}`);
       return;

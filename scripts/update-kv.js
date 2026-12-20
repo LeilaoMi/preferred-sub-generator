@@ -357,6 +357,8 @@ export async function buildUpdatePayload({
     name: edgeName(item, index),
     latency: item.latency,
     speed: pickSpeed(item),
+    // P-38: 本轮实测带宽单独落字段，不和源自带 speed 混在一个数里（口径可查）
+    measuredSpeed: Number.isFinite(Number(item.measuredSpeed)) && Number(item.measuredSpeed) > 0 ? Number(item.measuredSpeed) : null,
     colo: item.colo,
     edgeVerified: item.edgeVerified,
     source: item.source,
@@ -369,21 +371,36 @@ export async function buildUpdatePayload({
   const pendingCn = [];
   if (process.env.ALLOW_RELAY !== "0") {
     const passed = new Set(nextBestIps.map((item) => item.address));
-    // 美国反代（已在美国过 trace + 落地白名单）排前面，带上机房
-    for (const item of relayRanked) {
-      if (pendingCn.length >= pendingLimit) break;
-      if (passed.has(item.address)) continue;
+    const pushRelay = (item) => {
+      if (passed.has(item.address)) return;
       passed.add(item.address);
       pendingCn.push({ address: item.address, port: item.port, ports: [item.port], name: `待验证 ${item.address}`, latency: item.latency, speed: null, colo: item.colo || "", edgeVerified: Boolean(item.colo), source: item.source, pendingCn: true });
-    }
-    for (const candidate of candidates) {
-      if (isUsCheckableRelay(candidate.source)) continue;
-      if (pendingCn.length >= pendingLimit) break;
-      if (candidate.source === "edge-manual" || !isRelaySource(candidate.source)) continue;
-      if (passed.has(candidate.address) || !/^\d+\.\d+\.\d+\.\d+$/.test(candidate.address)) continue;
+    };
+    const pushDirect = (candidate) => {
+      if (passed.has(candidate.address) || !/^\d+\.\d+\.\d+\.\d+$/.test(candidate.address)) return;
       passed.add(candidate.address);
       const port = Number(candidate.port) || 443;
       pendingCn.push({ address: candidate.address, port, ports: [port], name: `待验证 ${candidate.address}`, latency: null, speed: null, colo: "", edgeVerified: false, source: candidate.source, pendingCn: true });
+    };
+    const directCandidates = candidates.filter(
+      (candidate) => !isUsCheckableRelay(candidate.source) && candidate.source !== "edge-manual" && isRelaySource(candidate.source),
+    );
+    // P-24: 美国反代（已在美国过 trace + 落地白名单）优先，但先给直进池的 cmliu 等
+    // 留约四成名额——以前 relayRanked 填满上限时 cmliu 永远进不了国内实测池。
+    // 直进池候选不够时，剩余名额二轮还给美国反代，不浪费。
+    const directReserve = pendingLimit > 0 ? Math.ceil(pendingLimit * 0.4) : 0;
+    const relayFirstCap = Math.max(0, pendingLimit - directReserve);
+    for (const item of relayRanked) {
+      if (pendingCn.length >= relayFirstCap) break;
+      pushRelay(item);
+    }
+    for (const candidate of directCandidates) {
+      if (pendingCn.length >= pendingLimit) break;
+      pushDirect(candidate);
+    }
+    for (const item of relayRanked) {
+      if (pendingCn.length >= pendingLimit) break;
+      pushRelay(item);
     }
   }
   // 覆盖阈值只数过审条目：未过审手动条目（edgeVerified=false）凑数不得顶替旧池（P-07）

@@ -37,9 +37,12 @@ export function buildVerifiedSnapshot(entries, pool = [], { now = Date.now(), en
   }
   const portOf = (address) => ports.get(address) || 443;
   const rttDropMs = readRttDropMs(env);
-  const snapshot = { updatedAt: new Date(now).toISOString(), all: rankList(entries, portOf, { now, rttDropMs }) };
+  const at = new Date(now).toISOString();
+  // P-20: 每份名单各自记生成时间；合并保留旧名单时不能拿合并的 updatedAt 给它续期
+  const snapshot = { updatedAt: at, allAt: at, all: rankList(entries, portOf, { now, rttDropMs }) };
   for (const isp of SNAPSHOT_ISPS) {
     snapshot[isp] = rankList(filterEntriesByIsp(entries, isp), portOf, { now, rttDropMs });
+    snapshot[`${isp}At`] = at;
   }
   return snapshot;
 }
@@ -49,11 +52,18 @@ export const SNAPSHOT_MAX_AGE_MS = 7 * 24 * 3600 * 1000;
 
 // 新快照够用才替换；各运营商分别判断，某一网这轮没测够就保留它上一轮的名单。
 // 每份名单单独记 `${key}At`（名单真正生成的时间），updatedAt 只表示最近一次合并，不再掩盖旧名单。
+function validStamp(value) {
+  return Number.isFinite(Date.parse(value || "")) ? value : null;
+}
+
 export function mergeSnapshot(previous, fresh, min = SNAPSHOT_MIN) {
-  const stamp = (snap, key) => snap?.[`${key}At`] || snap?.updatedAt || null;
+  // 新名单没带自己的时间戳才回退到它的 updatedAt（遗留快照）；保留旧名单时只认它自己的
+  // `${key}At`，绝不拿合并 updatedAt 续期——旧名单真生成时间缺失/非法就记 null，按过期处理
+  const freshStamp = (snap, key) => validStamp(snap?.[`${key}At`]) || validStamp(snap?.updatedAt);
+  const keptStamp = (snap, key) => validStamp(snap?.[`${key}At`]);
   if (!previous) {
     const out = { ...fresh };
-    for (const key of ["all", ...SNAPSHOT_ISPS]) out[`${key}At`] = stamp(fresh, key);
+    for (const key of ["all", ...SNAPSHOT_ISPS]) out[`${key}At`] = freshStamp(fresh, key);
     return out;
   }
   const out = { updatedAt: fresh.updatedAt };
@@ -62,7 +72,7 @@ export function mergeSnapshot(previous, fresh, min = SNAPSHOT_MIN) {
     const old = Array.isArray(previous[key]) ? previous[key] : [];
     const useNext = next.length >= min || next.length >= old.length;
     out[key] = useNext ? next : old;
-    out[`${key}At`] = useNext ? stamp(fresh, key) : stamp(previous, key);
+    out[`${key}At`] = useNext ? freshStamp(fresh, key) : keptStamp(previous, key);
   }
   return out;
 }
@@ -70,8 +80,12 @@ export function mergeSnapshot(previous, fresh, min = SNAPSHOT_MIN) {
 export function snapshotList(snapshot, isp, { now = Date.now(), maxAgeMs = SNAPSHOT_MAX_AGE_MS } = {}) {
   if (!snapshot || typeof snapshot !== "object") return [];
   const key = isp && SNAPSHOT_ISPS.includes(isp) ? isp : "all";
-  const at = Date.parse(snapshot[`${key}At`] || snapshot.updatedAt || "");
-  if (maxAgeMs > 0 && Number.isFinite(at) && now - at > maxAgeMs) return [];
+  // 键存在（哪怕是 null，合并保留旧名单时写下的"无可信时间"）就不回退 updatedAt；
+  // 完全没有该键的遗留快照才用整体 updatedAt 当生成时间
+  const stampKey = `${key}At`;
+  const at = Date.parse((stampKey in snapshot ? snapshot[stampKey] : snapshot.updatedAt) || "");
+  // P-20: 时间戳缺失/非法不能绕过过期检查——没有可信生成时间的名单不拿来兜底
+  if (maxAgeMs > 0 && (!Number.isFinite(at) || now - at > maxAgeMs)) return [];
   const list = Array.isArray(snapshot[key]) ? snapshot[key] : [];
   return list.filter((item) => item && typeof item.address === "string" && Number.isFinite(Number(item.rtt)));
 }

@@ -31,7 +31,9 @@ const API = `${API_BASE}/measurements`;
 // 三网各取 1 个家宽探针，按 ASN 定位（见 lib/globalping.js）
 export const ISP_LOCATIONS = cnLocations();
 const KEEP_MS = 3 * 24 * 3600 * 1000;
-const MAX_ENTRIES = 3000;
+// P-25: 3000 条时每轮新增几百条，三天窗口实际只剩约两天。放宽到 10000 并按时间倒序保留，
+// 保证留下的必是窗口内最新记录（KV 值约 1.5MB，远低于 25MiB 上限）
+export const MAX_CN_PROBE_ENTRIES = 10000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -188,10 +190,12 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   ipOnly.filter((n) => n.source === "edge-manual").forEach(push);
   const keepFresh = Math.floor(budget / 3);
   ipOnly.filter((n) => okBefore.has(n.address)).slice(0, keepFresh).forEach(push);
+  // P-24: 固定份额给「没测过的待验证池节点」——美国反代（relay-*）和直进池的 cmliu 等
+  // 都在 CN_PENDING_IPS 里带 pendingCn，只认 relay- 前缀会让后者永远轮不到固定份额
   const relayCap = out.length + Math.floor(budget * RELAY_US_SHARE);
   for (const node of ipOnly) {
     if (out.length >= relayCap) break;
-    if (node.pendingCn && String(node.source || "").startsWith("relay-") && !testedBefore.has(node.address) && !isDead(node.address)) push(node);
+    if (node.pendingCn && !testedBefore.has(node.address) && !isDead(node.address)) push(node);
   }
   const goodCap = out.length + Math.floor(budget * GOOD_SUBNET_SHARE);
   for (const node of ipOnly) {
@@ -220,7 +224,10 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
 
 export function mergeEntries(previous, fresh, now = Date.now()) {
   const since = new Date(now - KEEP_MS).toISOString();
-  return [...fresh, ...previous].filter((e) => typeof e?.at === "string" && e.at >= since).slice(0, MAX_ENTRIES);
+  return [...fresh, ...previous]
+    .filter((e) => typeof e?.at === "string" && e.at >= since)
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+    .slice(0, MAX_CN_PROBE_ENTRIES);
 }
 
 // 社区实测池：从别人公开的 /cn-verified 拉国内已验证 IP。

@@ -16,7 +16,7 @@ import { getNodeConfig, getNodeConfigFromUrl, nodeConfigToTemplate, validateNode
 import { readBestIps, readBestIpsV6, readPendingCnIps } from "./kv.js";
 import { filterNodesByColo, isMeasuredOk, parseColoFilter, readMinNodes, readRttDropMs, sampleNodes, selectVerifiedNodes, withPreferredPort } from "./node-filter.js";
 import { getPreferredPortOrder, NON_TLS_PORTS } from "../utils/ports.js";
-import { applyLandingToScores, workerLanding } from "../utils/landing.js";
+import { applyLandingToScores, isAllowedLanding, workerLanding } from "../utils/landing.js";
 
 const MAX_NODES = 50;
 // 探测旁路给 edgetunnel 的节点上限
@@ -110,8 +110,11 @@ function base64Encode(text) {
 }
 
 function wrapText(text, width) {
-  if (!Number.isFinite(width) || width <= 0) return text;
-  return text.match(new RegExp(`.{1,${width}}`, "g"))?.join("\n") || text;
+  // P-38: 宽度只认正整数——小数先向下取整，非数字/非正数不换行。
+  // 之前 76.5 会拼出非法量词实际等于不换行，还不报错。
+  const w = Math.floor(Number(width));
+  if (!Number.isFinite(w) || w <= 0) return text;
+  return text.match(new RegExp(`.{1,${w}}`, "g"))?.join("\n") || text;
 }
 
 // 子域名决定运营商：ct./cu./cm.<你的域名>（也认 dx/lt/yd）。edgetunnel 的 sub:// 会丢掉 ?参数但保留子域名，
@@ -146,14 +149,22 @@ export function edgeCacheKey(url, edgeIsp) {
   return new Request(`${url.origin}/__edge-cache/sub?${params.toString()}`);
 }
 
-async function edgeSnapshotResponse(env, isp) {
+async function edgeSnapshotResponse(env, isp, probeState = null) {
   let items = [];
   try {
     items = snapshotList(await readSnapshot(env.SUB_KV, CN_VERIFIED_KEY).catch(() => null), isp);
   } catch {
     items = [];
   }
-  const nodes = dropTlsPortMismatch(items.slice(0, PROBE_MAX_NODES), EDGE_TEMPLATE);
+  // P-19: 回退快照与主路径同口径——落地白名单同样过滤（没有 colo 的快照节点证明不了落地，
+  // 开了白名单时剔除）；过滤后为空就显式失败，不再返回 200 空正文被缓存 5 分钟冒充可用。
+  const landing = workerLanding(env, probeState);
+  const landed = landing ? items.filter((item) => isAllowedLanding(item.colo, landing)) : items;
+  const nodes = dropTlsPortMismatch(landed.slice(0, PROBE_MAX_NODES), EDGE_TEMPLATE);
+  if (nodes.length === 0) {
+    console.log(`edge snapshot fallback empty (isp=${isp || "all"} landing=${landing ? "on" : "off"})`);
+    return jsonResponse(errorPayload("NO_AVAILABLE_NODES", "No available nodes"), 503);
+  }
   return privateTextResponse(base64Encode(generateVlessSubscription(EDGE_TEMPLATE, nodes)), "text/plain; charset=utf-8", subscriptionHeaders("preferred-sub-edge.txt"));
 }
 
@@ -191,7 +202,9 @@ export async function handleSub(request, env) {
   if (!edgeRate.allowed) return jsonResponse({ error: edgeRate.error }, edgeRate.status);
 
   const cache = typeof caches !== "undefined" ? caches.default : null;
-  const edgeIsp = ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP);
+  // P-19: 默认运营商与主路径同口径——子域名 → Pages SUB_DEFAULT_ISP → China Probe 写入 KV 的 defaultIsp
+  const edgeProbeState = await readProbeState(env.SUB_KV);
+  const edgeIsp = ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP) || normalizeIsp(edgeProbeState?.defaultIsp);
   const cacheKey = edgeCacheKey(url, edgeIsp);
   if (cache) {
     try {
@@ -209,7 +222,7 @@ export async function handleSub(request, env) {
     response = null;
   }
   if (!response || !response.ok) {
-    response = await edgeSnapshotResponse(env, edgeIsp);
+    response = await edgeSnapshotResponse(env, edgeIsp, edgeProbeState);
   }
   if (cache && response.ok) {
     try {
@@ -294,7 +307,7 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       return jsonResponse(errorPayload("UNSUPPORTED_TRANSPORT", `只支持 ws 传输，当前节点是 ${transport}`), 400);
     }
   }
-  const { colos } = parseColoFilter(url.searchParams.get("colo"), request);
+  const { colos, requested: requestedColos } = parseColoFilter(url.searchParams.get("colo"), request);
   // 2026-10-12 重设计：删除 mode=cidr（Karing 真实链路验证失败，已证伪）。
   // 采样不解决"IP 是否服务你的域名"问题，删掉比留着诚实。
   let nodes;
@@ -352,10 +365,16 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   // P1-3: SUB_PREFERRED_PORTS 可覆盖端口顺序
   const portOrder = getPreferredPortOrder(env);
   // 先过滤（TLS 端口不匹配）再截断，避免坏节点占满名额后返回空
+  const coloFilter = filterNodesByColo(nodes, colos);
   const colosFiltered = dropTlsPortMismatch(
-    filterNodesByColo(nodes, colos).nodes.map((node) => withPreferredPort(node, portOrder)),
+    coloFilter.nodes.map((node) => withPreferredPort(node, portOrder)),
     template,
   );
+  // P-22: 普通 /sub 的 colo 零命中显式 503，不再静默回退全量（/best 仍用 filter.fallback
+  // 显式报告回退，口径不变）；edgetunnel 探测保留回退，靠快照兜底和 200 契约兜底。
+  if (!edgeProbe && (coloFilter.fallback || (requestedColos.length > 0 && colos.length === 0))) {
+    return jsonResponse(errorPayload("COLO_NO_MATCH", `No nodes match colo: ${requestedColos.join(",")}`), 503);
+  }
   const limit = getLimit(url, edgeProbe ? PROBE_MAX_NODES : MAX_NODES);
   if (sampleMode) {
     // 显式 mode=sample 才随机抽样（可选玩法，不再是 edgetunnel 的默认行为）
@@ -364,12 +383,14 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     nodes = colosFiltered.slice(0, limit);
   } else {
     // 默认（含 edgetunnel 探测）：固定输出 国内实测 ok > 手动置顶 > 过审池补齐，每次结果一致
-    nodes = selectVerifiedNodes(colosFiltered, scores, { limit, env, fill: !landing });
+    // P-22: 开了落地白名单时不允许“全部判死退回原列表”的静默回退，空结果由下面显式 503
+    nodes = selectVerifiedNodes(colosFiltered, scores, { limit, env, fill: !landing, allowEmptyFallback: !landing });
   }
   // P2-6: ?ip6=1 追加未实测 IPv6（不占 limit 名额、不进排名抽样；探测旁路不混入）
   if (!edgeProbe && url.searchParams.get("ip6") === "1") {
     const v6Nodes = await readBestIpsV6(env.SUB_KV);
-    nodes = [...nodes, ...v6Nodes.map((node) => withPreferredPort({ ...node, name: `[IPv6] ${node.name || node.address}` }, portOrder))];
+    // P-38: ip6 追加同样过 TLS 端口过滤，非 TLS 端口的 v6 节点进不了 TLS 订阅，不混进来
+    nodes = [...nodes, ...dropTlsPortMismatch(v6Nodes.map((node) => withPreferredPort({ ...node, name: `[IPv6] ${node.name || node.address}` }, portOrder)), template)];
   }
   // 多域名轮换（可选，SUB_ROTATE_HOSTS=1）：节点的 host/sni 只用该运营商国内体检没被墙的域名
   if (!edgeProbe) {

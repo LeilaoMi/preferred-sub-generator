@@ -113,6 +113,8 @@ export function decorateMeasured(node, score) {
     userRegion: score.region || undefined,
     userSpeed: score.speed != null && Number.isFinite(Number(score.speed)) ? round(Number(score.speed), 2) : undefined,
     userSamples: Number.isFinite(Number(score.samples)) ? Number(score.samples) : undefined,
+    // P-36: 快照/社区兜底分数带 stale 标记，节点名不能还标「实测」
+    ...(score.stale ? { userRttStale: true } : {}),
   };
 }
 
@@ -231,7 +233,7 @@ export function readMinNodes(env = {}) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_MIN_NODES;
 }
 
-export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, rttDropMs, fill = true } = {}) {
+export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, rttDropMs, fill = true, allowEmptyFallback = true } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const dropMs = rttDropMs ?? readRttDropMs(env);
   const floor = minNodes ?? readMinNodes(env);
@@ -255,8 +257,9 @@ export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, 
   // fill=false（开了落地白名单）：没实测过的节点证明不了落地，不拿来补位
   const filler = fill && verified.length < floor ? rest.slice(0, floor - verified.length) : [];
   let result = [...verified, ...filler];
-  // 全部被判死时保留原列表，订阅不断流（开了白名单也一样：稳定优先，空订阅比落地不符更糟；
-  // 实际很少走到这里，前面有落地合格的国内快照兜底）
-  if (result.length === 0) result = list.slice();
+  // 全部被判死时默认保留原列表，订阅不断流。
+  // P-22: 开了落地白名单的 /sub 传 allowEmptyFallback=false——静默退回未过滤列表等于白名单失效，
+  // 宁可让上层返回显式空结果错误（503），也不发一池落点不符的节点冒充白名单生效。
+  if (result.length === 0 && allowEmptyFallback) result = list.slice();
   return result.slice(0, cap);
 }
