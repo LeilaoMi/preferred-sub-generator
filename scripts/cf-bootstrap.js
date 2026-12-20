@@ -61,10 +61,13 @@ export async function ensurePagesProject({ account, token, project, fetchImpl })
 // P-33 all 单：共享哈希盐在部署时由 bootstrap 生成并回读确认后写入 KV，运行时只读不铸。
 // KV 值接口走原始文本 body（cf() 的 JSON 序列化不适用）。
 export async function ensureHashSalt({ account, token, kvId, fetchImpl = fetch }) {
-  const safeAccount = encodeURIComponent(String(account || ""));
-  const safeKvId = encodeURIComponent(String(kvId || ""));
-  if (!safeAccount || !safeKvId) throw new Error("读 KV 哈希盐失败：缺少 account 或 kv id");
-  const url = `${API}/accounts/${safeAccount}/storage/kv/namespaces/${safeKvId}/values/${encodeURIComponent("SPEEDTEST_CLIENT_HASH_SALT")}`;
+  const accountId = String(account || "");
+  const kvNamespaceId = String(kvId || "");
+  // Cloudflare account/KV id 都是 32 位十六进制；先按白名单校验再拼固定 host 的 URL，避免段内字符改写请求路径
+  if (!/^[a-f0-9]{32}$/i.test(accountId) || !/^[a-f0-9]{32}$/i.test(kvNamespaceId)) {
+    throw new Error("读 KV 哈希盐失败：account 或 kv id 格式无效");
+  }
+  const url = `${API}/accounts/${accountId}/storage/kv/namespaces/${kvNamespaceId}/values/${encodeURIComponent("SPEEDTEST_CLIENT_HASH_SALT")}`;
   const headers = { Authorization: `Bearer ${token}` };
   const read = async () => {
     const res = await fetchImpl(url, { headers });

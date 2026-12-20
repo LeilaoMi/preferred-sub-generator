@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { bootstrap, renderWrangler } from "../scripts/cf-bootstrap.js";
+import { bootstrap, ensureHashSalt, renderWrangler } from "../scripts/cf-bootstrap.js";
 
 function mockCf(routes) {
   const calls = [];
@@ -59,4 +59,26 @@ test("D1 建不了时去掉绑定，回传降级为 KV", async () => {
   assert.equal(r.kv.id, "k");
   assert.equal(r.d1.skipped, true);
   assert.doesNotMatch(await fs.readFile(file, "utf8"), /d1_databases/);
+});
+
+test("ensureHashSalt：id 非 32 位十六进制时拒绝且不发请求；合法 id 走固定 Cloudflare host", async () => {
+  const account = "a".repeat(32);
+  const kvId = "b".repeat(32);
+  let stored = "";
+  const calls = [];
+  const fetchImpl = async (url, opts = {}) => {
+    calls.push(String(url));
+    if (opts.method === "PUT") { stored = opts.body; return new Response("", { status: 200 }); }
+    return new Response(stored, { status: stored ? 200 : 404 });
+  };
+  const made = await ensureHashSalt({ account, token: "t", kvId, fetchImpl });
+  assert.deepEqual(made, { provisioned: true, created: true, confirmed: true });
+  assert.ok(calls.every((u) => u.startsWith(`https://api.cloudflare.com/client/v4/accounts/${account}/storage/kv/namespaces/${kvId}/values/`)));
+
+  let badCalls = 0;
+  await assert.rejects(
+    ensureHashSalt({ account: "../../evil", token: "t", kvId, fetchImpl: async () => { badCalls += 1; return new Response("", { status: 200 }); } }),
+    /格式无效/
+  );
+  assert.equal(badCalls, 0, "格式无效不得发请求");
 });
