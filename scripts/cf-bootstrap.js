@@ -58,53 +58,6 @@ export async function ensurePagesProject({ account, token, project, fetchImpl })
   return { created: true };
 }
 
-// P-33 all 单：共享哈希盐在部署时由 bootstrap 生成并回读确认后写入 KV，运行时只读不铸。
-// KV 值接口走原始文本 body（cf() 的 JSON 序列化不适用）。
-export async function ensureHashSalt({ account, token, kvId, fetchImpl = fetch }) {
-  const accountId = String(account || "");
-  const kvNamespaceId = String(kvId || "");
-  // Cloudflare account/KV id 都是 32 位十六进制；先按白名单校验再拼固定 host 的 URL，避免段内字符改写请求路径
-  if (!/^[a-f0-9]{32}$/i.test(accountId) || !/^[a-f0-9]{32}$/i.test(kvNamespaceId)) {
-    throw new Error("读 KV 哈希盐失败：account 或 kv id 格式无效");
-  }
-  const url = `${API}/accounts/${accountId}/storage/kv/namespaces/${kvNamespaceId}/values/${encodeURIComponent("SPEEDTEST_CLIENT_HASH_SALT")}`;
-  const headers = { Authorization: `Bearer ${token}` };
-  const read = async () => {
-    const res = await fetchImpl(url, { headers });
-    if (res.status === 404) return "";
-    if (!res.ok && res.status !== 404) throw new Error(`读 KV 哈希盐失败 ${res.status}`);
-    return (await res.text()).trim();
-  };
-  const existing = await read();
-  if (existing.length >= 16) return { provisioned: true, created: false };
-  const generated = crypto.randomUUID();
-  const put = await fetchImpl(url, { method: "PUT", headers: { ...headers, "Content-Type": "text/plain" }, body: generated });
-  if (!put.ok) throw new Error(`写 KV 哈希盐失败 ${put.status}`);
-  // 回读确认（KV 传播后应读到刚写入的值）；读不到时明确标记未确认，调用方告警——
-  // 运行时 feedback 会在无共享盐时拒绝（503），不会拿未确认的盐落库。
-  // 必须连续两次回读一致才算确认：单次回读可能撞在另一并发写覆盖的窗口里读到中间值，
-  // 双读一致才说明该值已在 KV 稳定（后写者胜出时采纳其盐，adopted）。
-  let candidate = "";
-  let candidateReads = 0;
-  for (let i = 0; i < 4; i += 1) {
-    const current = await read();
-    if (current.length >= 16) {
-      candidateReads = current === candidate ? candidateReads + 1 : 1;
-      candidate = current;
-      if (candidateReads >= 2) {
-        return current === generated
-          ? { provisioned: true, created: true, confirmed: true }
-          : { provisioned: true, created: true, confirmed: true, adopted: true };
-      }
-    } else {
-      candidate = "";
-      candidateReads = 0;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 25));
-  }
-  return { provisioned: false, created: true, confirmed: false };
-}
-
 export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03", vars = {} }) {
   let text = `name = "${project}"\npages_build_output_dir = "public"\ncompatibility_date = "${compatibilityDate}"\n\n[[kv_namespaces]]\nbinding = "SUB_KV"\nid = "${kvId}"\n`;
   if (d1Id) text += `\n[[d1_databases]]\nbinding = "SPEED_DB"\ndatabase_name = "${d1Name}"\ndatabase_id = "${d1Id}"\n`;
@@ -129,16 +82,16 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   const committed = await fs.readFile(wranglerPath, "utf8").catch(() => "");
 
   const kv = await ensureKv({ account, token, title: env.KV_TITLE || DEFAULTS.kvTitle, presetId: env.CLOUDFLARE_NAMESPACE_ID, fetchImpl });
-  // 哈希盐预置（失败不挡部署，但会告警：无共享盐时测速/IP 反馈回 503，直到配 IP_HASH_SALT 或下次部署补齐）
-  let salt = { provisioned: false };
-  try {
-    salt = await ensureHashSalt({ account, token, kvId: kv.id, fetchImpl });
-  } catch (error) {
-    console.warn(`KV 哈希盐预置失败：${error.message}（无共享盐时反馈接口将拒绝请求，请人工用 wrangler kv put 写入 SPEEDTEST_CLIENT_HASH_SALT 或配置 IP_HASH_SALT）`);
+  // P-33 硬保证（Cue 1946）：哈希盐只认部署级环境变量 IP_HASH_SALT（或 SUB_TOKEN），
+  // bootstrap 不再往 KV 写盐——KV 最终一致、没有 CAS，写后回读确认不了各 PoP 读到同一把。
+  // 本地能看到的配置来源只有本次 env 与仓库已提交的 wrangler.toml；都没有时明确告警：
+  // 反馈接口将回 503，直到在 Pages 环境变量里配好 IP_HASH_SALT 并重新部署。
+  const saltConfigured = Boolean(String(env.IP_HASH_SALT || env.SUB_TOKEN || "").trim())
+    || /IP_HASH_SALT\s*=|SUB_TOKEN\s*=/.test(committed);
+  if (!saltConfigured) {
+    console.warn("未检测到 IP_HASH_SALT/SUB_TOKEN 环境盐配置：测速/IP 反馈接口将回 503，请在 Pages 环境变量里配置 IP_HASH_SALT（至少 16 位随机串）后重新部署");
   }
-  if (salt.created && !salt.confirmed) {
-    console.warn("KV 哈希盐已写入但回读未确认（KV 传播中）：运行时无盐感知时将拒绝反馈，请稍后核查该键是否已生效");
-  }
+  const salt = { configured: saltConfigured };
   // 只有原作者账号里才有仓库里写死的 D1 id；复刻者账号查不到会自动新建
   const d1 = await ensureD1({ account, token, name: DEFAULTS.d1Name, fallbackId: env.CLOUDFLARE_NAMESPACE_ID ? readCommitted(committed, "database_id") : "", fetchImpl });
   const pages = env.BOOTSTRAP_PAGES === "1" ? await ensurePagesProject({ account, token, project, fetchImpl }) : { created: false };

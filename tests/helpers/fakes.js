@@ -27,3 +27,67 @@ export function installFakeCaches() {
     },
   };
 }
+
+// 假 D1（setup_failures 档）：每条语句执行瞬间原子生效、语句间可任意交错，
+// 与真实 D1/SQLite 单语句原子性一致；同一 fake 供多个模块实例共享即模拟多个 isolate。
+export function createSetupD1({ throwOnRead = false } = {}) {
+  const rows = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind: (...args) => ({
+          async run() {
+            if (sql.startsWith("INSERT INTO setup_failures")) {
+              if (sql.includes("SELECT ? WHERE")) {
+                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
+                if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
+              }
+              rows.push({ at: args[0] });
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) {
+              const inWindow = rows.filter((r) => r.at > args[0] && r.at > 0).length;
+              if (inWindow >= args[1]) return { success: true, meta: { changes: 0 } };
+              const deleted = rows.length;
+              rows.length = 0;
+              return { success: true, meta: { changes: deleted } };
+            }
+            if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
+              const twoSided = sql.includes("(at > 0 AND at < ?)");
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                const hit = twoSided
+                  ? (rows[i].at > 0 && rows[i].at < args[0]) || (rows[i].at < 0 && rows[i].at > args[1])
+                  : rows[i].at < args[0];
+                if (hit) rows.splice(i, 1);
+              }
+              return { success: true, meta: { changes: 1 } };
+            }
+            throw new Error(`Unexpected bound run: ${sql}`);
+          },
+          async all() {
+            if (sql.startsWith("SELECT at FROM setup_failures")) {
+              if (throwOnRead) throw new Error("d1 read boom");
+              const [since, limit] = args;
+              const results = rows
+                .filter((r) => r.at > since && r.at > 0)
+                .sort((a, b) => b.at - a.at)
+                .slice(0, limit)
+                .map((r) => ({ at: r.at }));
+              return { results };
+            }
+            throw new Error(`Unexpected all: ${sql}`);
+          },
+        }),
+        async run() {
+          if (sql.startsWith("CREATE ")) return { success: true };
+          if (sql === "DELETE FROM setup_failures") {
+            rows.length = 0;
+            return { success: true, meta: { changes: 1 } };
+          }
+          throw new Error(`Unexpected unbound run: ${sql}`);
+        },
+      };
+    },
+  };
+  return { SPEED_DB: db, _rows: rows };
+}

@@ -6,16 +6,14 @@ import { handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_ADMIN_TOKEN_KEY, sha256Hex } from "../src/security/auth.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import {
-  KV_HASH_SALT_KEY,
   hashClientIp,
   insertFeedback,
-  resetHashSaltCache,
   resolveHashSalt,
 } from "../src/api/speedtest-db.js";
 import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
-import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -102,7 +100,7 @@ function setupPost(ip, setupCode, token = "this-is-a-long-test-token") {
   });
 }
 
-test("P-12 rework: SETUP_ATTEMPTS KV get/put failures fail closed (503), correct code cannot bypass", async () => {
+test("P-12 cue1946: without D1 the setup endpoint fails closed (503) and never consults KV attempts state", async () => {
   resetRateLimit();
   const kv = createMapKv({}, { getThrowKey: "SETUP_ATTEMPTS", putThrowKey: "SETUP_ATTEMPTS" });
   const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
@@ -115,7 +113,7 @@ test("P-12 rework: SETUP_ATTEMPTS KV get/put failures fail closed (503), correct
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token is never written while attempts KV is down");
 });
 
-test("P-12 rework: attempts KV put failure alone also fails closed on the correct-code path", async () => {
+test("P-12 cue1946: KV put failures are irrelevant without D1 — still 503, correct code cannot bypass", async () => {
   resetRateLimit();
   const kv = createMapKv({}, { putThrowKey: "SETUP_ATTEMPTS" });
   const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
@@ -125,18 +123,19 @@ test("P-12 rework: attempts KV put failure alone also fails closed on the correc
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
 });
 
-test("P-12 rework: concurrent wrong codes are serialized and count fully before locking", async () => {
+test("P-12 cue1946: concurrent wrong codes count fully in D1 before locking", async () => {
   resetRateLimit();
-  const kv = createMapKv({}, { getDelayMs: 5 });
-  const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: "correct-setup-code-9" };
   const results = await Promise.all(
     [0, 1, 2, 3, 4].map((i) => handleAdminSetupPost(setupPost(`198.51.100.${100 + i}`, "wrong-" + i), env)),
   );
-  // 同 isolate 串行化后前 4 次回 403，第 5 次写后复查触发锁定回 429
-  assert.deepEqual(results.map((r) => r.status), [403, 403, 403, 403, 429]);
-  const state = JSON.parse(kv._data.get("SETUP_ATTEMPTS"));
-  assert.equal(state.failures, 5, "no concurrent failure count is lost inside the isolate");
-  assert.ok(state.blockedUntil > Date.now());
+  const statuses = results.map((r) => r.status);
+  assert.ok(statuses.every((s) => s === 403 || s === 429), `only 403/429, got ${statuses.join(",")}`);
+  assert.ok(statuses.filter((s) => s === 403).length <= 4, `at most four failures are answered before the lock engages, got ${statuses.join(",")}`);
+  assert.ok(statuses.includes(429), `the lock engages within the batch, got ${statuses.join(",")}`);
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "no concurrent failure count is lost");
   const locked = await handleAdminSetupPost(setupPost("198.51.100.200", "correct-setup-code-9"), env);
   assert.equal(locked.status, 429);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
@@ -202,60 +201,48 @@ test("P-09 rework: edgetunnel bypass now counts in the anonymous read bucket eve
   assert.equal(lastStatus, 429);
 });
 
-test("P-33 all: concurrent cold starts share the provisioned KV salt (runtime reads, never mints)", async () => {
-  resetHashSaltCache();
-  try {
-    const provisioned = "provisioned-salt-0123456789";
-    const kv = createMapKv({ [KV_HASH_SALT_KEY]: provisioned }, { getDelayMs: 10 });
-    const env = { SUB_KV: kv };
-    const salts = await Promise.all([resolveHashSalt(env), resolveHashSalt(env), resolveHashSalt(env)]);
-    assert.deepEqual(salts, [provisioned, provisioned, provisioned]);
-    assert.equal(kv._data.get(KV_HASH_SALT_KEY), provisioned, "KV salt value is untouched");
-  } finally {
-    resetHashSaltCache();
-  }
+test("P-33 cue1946: concurrent resolves with forked KV salts all return the one deployment env salt", async () => {
+  const envSalt = "deployment-salt-0123456789";
+  const kvA = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-a-0123456789xx" });
+  const kvB = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-b-0123456789xx" });
+  const salts = await Promise.all([
+    resolveHashSalt({ SUB_KV: kvA, IP_HASH_SALT: envSalt }),
+    resolveHashSalt({ SUB_KV: kvB, IP_HASH_SALT: envSalt }),
+    resolveHashSalt({ SUB_KV: kvA, IP_HASH_SALT: envSalt }),
+  ]);
+  assert.deepEqual(salts, [envSalt, envSalt, envSalt]);
+  assert.equal(kvA._data.get("SPEEDTEST_CLIENT_HASH_SALT"), "fork-a-0123456789xx", "KV salt values are untouched");
 });
 
-test("P-33 rework3: KV failure with no established salt rejects instead of caching a divergent local salt", async () => {
-  resetHashSaltCache();
-  try {
-    const kv = createMapKv({}, { throwAll: true });
-    const env = { SUB_KV: kv };
-    await assert.rejects(() => resolveHashSalt(env), /hash salt unavailable/);
-    // 失败不缓存：再次调用仍拒绝，而不是抱着一把只在本 isolate 成立的盐继续用。
-    await assert.rejects(() => resolveHashSalt(env), /hash salt unavailable/);
-  } finally {
-    resetHashSaltCache();
-  }
+test("P-33 cue1946: KV failure cannot matter — without env salt resolution rejects, with env salt it resolves without touching KV", async () => {
+  const kv = createMapKv({}, { throwAll: true });
+  await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
+  await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
+  assert.equal(await resolveHashSalt({ SUB_KV: kv, IP_HASH_SALT: "env-salt-0123456789x" }), "env-salt-0123456789x");
 });
 
-test("P-33 all: /ip-feedback uses the provisioned KV salt even without env salt/token", async () => {
-  resetHashSaltCache();
+test("P-33 cue1946: /ip-feedback hashes with the env salt even when KV holds a different salt", async () => {
   resetRateLimit();
-  try {
-    const kv = createMapKv({
-      [KV_ADMIN_TOKEN_KEY]: await sha256Hex("kv-admin-token-xyz"),
-      [KV_HASH_SALT_KEY]: "provisioned-salt-0123456789",
-    });
-    const env = { SUB_KV: kv };
-    const res = await handleIpFeedbackPost(new Request("https://example.com/api/ip-feedback", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: "Bearer kv-admin-token-xyz",
-        "cf-connecting-ip": "203.0.113.210",
-      },
-      body: JSON.stringify({ results: [{ address: "1.2.3.4", port: 443, colo: "SIN", rtt: 23 }] }),
-    }), env);
-    assert.equal(res.status, 200);
-    const storedSalt = kv._data.get(KV_HASH_SALT_KEY);
-    assert.equal(storedSalt, "provisioned-salt-0123456789", "the provisioned KV salt is used as-is");
-    const entries = JSON.parse(kv._data.get("IP_FEEDBACK"));
-    assert.equal(entries[0].clientHash, await hashClientIp("203.0.113.210", storedSalt));
-    assert.notEqual(entries[0].clientHash, await hashClientIp("203.0.113.210", ""));
-  } finally {
-    resetHashSaltCache();
-  }
+  const configured = "env-configured-salt-0123";
+  const kv = createMapKv({
+    [KV_ADMIN_TOKEN_KEY]: await sha256Hex("kv-admin-token-xyz"),
+    SPEEDTEST_CLIENT_HASH_SALT: "provisioned-salt-0123456789",
+  });
+  const env = { SUB_KV: kv, IP_HASH_SALT: configured };
+  const res = await handleIpFeedbackPost(new Request("https://example.com/api/ip-feedback", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer kv-admin-token-xyz",
+      "cf-connecting-ip": "203.0.113.210",
+    },
+    body: JSON.stringify({ results: [{ address: "1.2.3.4", port: 443, colo: "SIN", rtt: 23 }] }),
+  }), env);
+  assert.equal(res.status, 200);
+  assert.equal(kv._data.get("SPEEDTEST_CLIENT_HASH_SALT"), "provisioned-salt-0123456789", "the KV salt is untouched and unused");
+  const entries = JSON.parse(kv._data.get("IP_FEEDBACK"));
+  assert.equal(entries[0].clientHash, await hashClientIp("203.0.113.210", configured));
+  assert.notEqual(entries[0].clientHash, await hashClientIp("203.0.113.210", "provisioned-salt-0123456789"));
 });
 
 test("P-10 rework: docs agree SUB_PUBLIC lives in the repo variable, not only the Pages dashboard", async () => {

@@ -4,11 +4,11 @@ import { resetRateLimit } from "../src/security/rate-limit.js";
 import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import { handleAdminSetupPost } from "../src/api/admin-setup.js";
-import { KV_HASH_SALT_KEY, insertFeedback } from "../src/api/speedtest-db.js";
+import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { handleVersions } from "../src/api/versions.js";
 import { PUBLIC_CACHE_PARAMS, SUB_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
-import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 // PR2 all 单回归（Issue #7）：P-12 D1 原子计数、P-33 盐只读不铸、P-09 缓存键白名单、
 // P-11 插入守卫额度账、Pickle M40-05。全部用假 KV / 假 D1，不碰生产接口。
@@ -40,70 +40,6 @@ function setupPost(code, ip) {
 }
 
 const CODE = "correct-setup-code-9";
-
-// 假 D1（setup_failures 档）：每条语句执行瞬间原子生效、语句间可任意交错，
-// 与真实 D1/SQLite 单语句原子性一致；两个模块实例共用同一份 rows 模拟两个 isolate。
-function createSetupD1({ throwOnRead = false } = {}) {
-  const rows = [];
-  const db = {
-    prepare(sql) {
-      return {
-        bind: (...args) => ({
-          async run() {
-            if (sql.startsWith("INSERT INTO setup_failures")) {
-              if (sql.includes("SELECT ? WHERE")) {
-                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
-                if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
-              }
-              rows.push({ at: args[0] });
-              return { success: true, meta: { changes: 1 } };
-            }
-            if (sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) {
-              const inWindow = rows.filter((r) => r.at > args[0] && r.at > 0).length;
-              if (inWindow >= args[1]) return { success: true, meta: { changes: 0 } };
-              const deleted = rows.length;
-              rows.length = 0;
-              return { success: true, meta: { changes: deleted } };
-            }
-            if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
-              const twoSided = sql.includes("(at > 0 AND at < ?)");
-              for (let i = rows.length - 1; i >= 0; i -= 1) {
-                const hit = twoSided
-                  ? (rows[i].at > 0 && rows[i].at < args[0]) || (rows[i].at < 0 && rows[i].at > args[1])
-                  : rows[i].at < args[0];
-                if (hit) rows.splice(i, 1);
-              }
-              return { success: true, meta: { changes: 1 } };
-            }
-            throw new Error(`Unexpected bound run: ${sql}`);
-          },
-          async all() {
-            if (sql.startsWith("SELECT at FROM setup_failures")) {
-              if (throwOnRead) throw new Error("d1 read boom");
-              const [since, limit] = args;
-              const results = rows
-                .filter((r) => r.at > since && r.at > 0)
-                .sort((a, b) => b.at - a.at)
-                .slice(0, limit)
-                .map((r) => ({ at: r.at }));
-              return { results };
-            }
-            throw new Error(`Unexpected all: ${sql}`);
-          },
-        }),
-        async run() {
-          if (sql.startsWith("CREATE ")) return { success: true };
-          if (sql === "DELETE FROM setup_failures") {
-            rows.length = 0;
-            return { success: true, meta: { changes: 1 } };
-          }
-          throw new Error(`Unexpected unbound run: ${sql}`);
-        },
-      };
-    },
-  };
-  return { SPEED_DB: db, _rows: rows };
-}
 
 test("P-12 all: D1-mode wrong codes lock atomically across isolates (four 403 max, then 429)", async () => {
   resetRateLimit();
@@ -156,7 +92,7 @@ test("P-12 all: broken D1 fails closed with 503 (no silent KV fallback, no token
 });
 
 
-test("P-12 all: D1 success path clears failure rows before writing the token", async () => {
+test("P-12 all: D1 success path writes the token, then clears failure rows", async () => {
   resetRateLimit();
   const iso = await import("../src/api/admin-setup.js?all=d1-ok");
   const kv = createMapKv();
@@ -287,19 +223,23 @@ test("P-09 all: junk-param variants of /sub hit the same edge cache entry", asyn
   }
 });
 
-test("P-33 all: two isolates reject without a provisioned salt and share the seeded one, never minting", async () => {
-  const isoA = await import("../src/api/speedtest-db.js?all=salt-a");
-  const isoB = await import("../src/api/speedtest-db.js?all=salt-b");
-  const kv = createMapKv();
-  const env = { SUB_KV: kv };
-  await assert.rejects(() => isoA.resolveHashSalt(env), /hash salt unavailable/);
-  await assert.rejects(() => isoB.resolveHashSalt(env), /hash salt unavailable/);
-  assert.equal(kv._data.has(KV_HASH_SALT_KEY), false);
-  const seeded = "provisioned-salt-0123456789";
-  kv._data.set(KV_HASH_SALT_KEY, seeded);
-  assert.equal(await isoA.resolveHashSalt(env), seeded);
-  assert.equal(await isoB.resolveHashSalt(env), seeded);
-  assert.equal(kv.puts, 0, "runtime never writes a salt");
+test("P-33 cue1946: forked KV salts are ignored — only the deployment env salt resolves, identically across isolates", async () => {
+  const isoA = await import("../src/api/speedtest-db.js?all=salt-a2");
+  const isoB = await import("../src/api/speedtest-db.js?all=salt-b2");
+  const kvA = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-salt-a-0123456789" });
+  const kvB = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-salt-b-0123456789" });
+  // 无环境盐时：两个 isolate 各自 KV 里就算种子一把可用盐也拒绝——KV 盐根本不再被运行时读取，
+  // 两 PoP 读到不同陈旧值也影响不到落库哈希（这正是「新 head 前」实现闭不上的分叉面）。
+  await assert.rejects(() => isoA.resolveHashSalt({ SUB_KV: kvA }), /hash salt unavailable/);
+  await assert.rejects(() => isoB.resolveHashSalt({ SUB_KV: kvB }), /hash salt unavailable/);
+  assert.equal(kvA.puts, 0);
+  assert.equal(kvB.puts, 0, "runtime never writes a salt");
+  // 同一部署环境盐在两个 isolate 解析一致，与各自 KV 的分叉值无关
+  const envSalt = { IP_HASH_SALT: "deployment-salt-0123456789" };
+  assert.equal(await isoA.resolveHashSalt({ ...envSalt, SUB_KV: kvA }), "deployment-salt-0123456789");
+  assert.equal(await isoB.resolveHashSalt({ ...envSalt, SUB_KV: kvB }), "deployment-salt-0123456789");
+  // resolveHashSalt 仍可经同一模块直接调（handler 路径同此）
+  assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt-0123456789" }), "token-salt-0123456789");
 });
 
 // 估计守卫假 D1：守卫按 MAX(id)-MIN(id)+1 估计行数求值（args[6] 为上限，与真实 SQL 同形），
@@ -468,15 +408,97 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
   for (let i = 0; i < 200 && !clearHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
   try {
     assert.ok(clearHeld, "the correct-code request should be holding at the conditional clear");
-    const fifth = await isoA.handleAdminSetupPost(setupPost("wrong-code"), env);
-    assert.equal(fifth.status, 429, "the 5th wrong code lands and locks while the correct code is between claim and clear");
+    // token 已在本 isolate 写进 KV（写在清表之前）：同 isolate 的新请求会先看到 setupLocked，
+    // 而看不到该 KV 写的另一 isolate 的第 5 次错误照样落进共享 D1——直接落行模拟那一笔。
+    fake._rows.push({ at: Date.now() });
   } finally {
     releaseClear();
   }
   const correctRes = await correctPromise;
   assert.equal(correctRes.status, 429, "conditional clear must refuse to wipe a just-locked window");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token may be written");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the mid-flight token write is rolled back when the clear is refused");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused clear");
+});
+
+test("P-12 cue1946: without a SPEED_DB binding setup fails closed (503) for wrong and correct codes, no KV counting fallback", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const env = { SUB_KV: kv, SETUP_CODE: CODE };
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-code"), env)).status, 503);
+  assert.equal((await handleAdminSetupPost(setupPost(CODE), env)).status, 503);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  assert.equal(kv._data.has("SETUP_ATTEMPTS"), false, "no KV attempts state is written as a counting fallback");
+});
+
+test("P-12 cue1946: token KV put failure preserves failure rows (clear runs after the put) and the same correct code recovers", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-1"), env)).status, 403);
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-2"), env)).status, 403);
+  const origPut = kv.put.bind(kv);
+  let failPut = true;
+  kv.put = async (key, value) => {
+    if (key === KV_ADMIN_TOKEN_KEY && failPut) throw new Error("kv put boom");
+    return origPut(key, value);
+  };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(res.status, 503);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows survive a token-put failure: the clear never ran, count is not lost");
+  failPut = false;
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
+  assert.equal(fake._rows.length, 0, "successful retry clears the rows");
+});
+
+test("P-12 cue1946: 5th wrong code landing during the token put rolls the token back and refuses (429)", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
+  }
+  const origPut = kv.put.bind(kv);
+  let injected = false;
+  kv.put = async (key, value) => {
+    if (key === KV_ADMIN_TOKEN_KEY && !injected) {
+      injected = true;
+      fake._rows.push({ at: Date.now() });
+    }
+    return origPut(key, value);
+  };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(res.status, 429, "the lock that landed mid-put wins at the conditional clear");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the mid-put token write is rolled back, not left effective");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives the refused clear");
+});
+
+test("P-12 cue1946: conditional-clear D1 failure rolls the token back (503) and keeps failure rows", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  assert.equal((await handleAdminSetupPost(setupPost("wrong-1"), env)).status, 403);
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return { run: async () => { throw new Error("d1 clear boom"); }, all: bound.all };
+      },
+    };
+  };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(res.status, 503);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is left effective when the clear cannot be confirmed");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the pre-existing failure row is not lost");
 });
 
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {

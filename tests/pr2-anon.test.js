@@ -8,15 +8,13 @@ import { handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import {
-  KV_HASH_SALT_KEY,
   insertFeedback,
   pruneSpeedFeedback,
-  resetHashSaltCache,
   resolveHashSalt,
 } from "../src/api/speedtest-db.js";
 import { edgeCacheKey, handleSub } from "../src/api/sub.js";
 import { bootstrap, renderWrangler } from "../scripts/cf-bootstrap.js";
-import { listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, listFakeKv } from "./helpers/fakes.js";
 
 function fakeRequest(ip) {
   return { headers: { get: () => ip } };
@@ -104,30 +102,28 @@ test("P-09/P-11: checkRateLimit supports per-purpose buckets and thresholds with
   assert.equal(checkRateLimit(fakeRequest("198.51.100.1")).allowed, true);
 });
 
-test("P-12: wrong setup codes lock the setup window in KV (cross-isolate), correct code is refused while locked and works after expiry", async () => {
+test("P-12 cue1946: wrong setup codes lock the setup window in D1 (no KV fallback), correct code refused while locked and works after the window passes", async () => {
   resetRateLimit();
   const kv = createMapKv();
-  const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: "correct-setup-code-9" };
   const ip = "198.51.100.77";
   for (let i = 0; i < 5; i += 1) {
     const res = await handleAdminSetupPost(setupPost(ip, "wrong-" + i), env);
-    // 第 5 次错误写后复查即触发锁定，回 429（此前在第 6 次才回 429）
+    // 第 5 次错误落行即锁定，回 429
     assert.equal(res.status, i < 4 ? 403 : 429, `wrong attempt ${i + 1}`);
   }
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   const locked = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(locked.status, 429);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  // 锁过期后正确设置码可用，并清掉尝试状态
-  const state = JSON.parse(kv._data.get("SETUP_ATTEMPTS"));
-  state.blockedUntil = Date.now() - 1000;
-  state.windowStart = Date.now() - 16 * 60 * 1000;
-  kv._data.set("SETUP_ATTEMPTS", JSON.stringify(state));
-  for (const key of [...kv._data.keys()]) if (key.startsWith("SETUP_ATTEMPT_LOG/")) kv._data.delete(key);
+  // 窗口过期后正确设置码可用，并清掉 D1 失败行；KV 里从不写计数状态
+  for (const row of fake._rows) row.at = Date.now() - 16 * 60 * 1000;
   const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(ok.status, 200);
   assert.match(kv._data.get(KV_ADMIN_TOKEN_KEY), /^[0-9a-f]{64}$/);
-  assert.equal(kv._data.has("SETUP_ATTEMPTS"), false);
+  assert.equal(fake._rows.length, 0, "failure rows cleared on success");
+  assert.equal(kv._data.has("SETUP_ATTEMPTS"), false, "KV counting state is never written");
 });
 
 test("P-11 all: D1 insert at capacity batch-prunes the oldest 500-row prefix and lands under the cap", async () => {
@@ -187,24 +183,15 @@ test("P-11: anonymous D1 speedtest writes get the strict 3/min limit, admin writ
   assert.equal(adminEnv._rows.length, 4);
 });
 
-test("P-33 all: resolveHashSalt prefers configured salt; KV path reads the provisioned shared salt and never mints", async () => {
-  resetHashSaltCache();
+test("P-33 cue1946: resolveHashSalt only accepts the deployment env salt; any KV salt is ignored and never minted", async () => {
   assert.equal(await resolveHashSalt({ IP_HASH_SALT: "configured-salt" }), "configured-salt");
   assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt" }), "token-salt");
-
-  resetHashSaltCache();
-  const kv = createMapKv();
-  // KV 无预置盐：拒绝且不缓存、不回写——运行时绝不自铸盐
+  const kv = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "provisioned-salt-0123456789" });
+  // KV 里就算预置了可用盐也拒绝：运行时不再读 KV 盐（KV 最终一致证明不了各 PoP 同盐）
   await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
   await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
-  assert.equal(kv._data.has(KV_HASH_SALT_KEY), false, "runtime never writes a salt");
-  // bootstrap 预置后：读到同一把；本地缓存命中同一把；清缓存后从 KV 读回同一把
-  kv._data.set(KV_HASH_SALT_KEY, "provisioned-salt-0123456789");
-  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
-  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
-  resetHashSaltCache();
-  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
-  resetHashSaltCache();
+  assert.equal(kv._data.get("SPEEDTEST_CLIENT_HASH_SALT"), "provisioned-salt-0123456789", "KV salt untouched, runtime never writes a salt");
+  assert.equal(await resolveHashSalt({ SUB_KV: kv, IP_HASH_SALT: "configured-salt" }), "configured-salt", "env salt wins over any KV value");
 });
 
 test("P-18: edge cache key includes n/mode/colo/rank/isp so unlike requests never share a cached body", () => {

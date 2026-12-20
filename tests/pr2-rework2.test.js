@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { resetRateLimit } from "../src/security/rate-limit.js";
 import { handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
-import { insertFeedback, resetHashSaltCache, resolveHashSalt } from "../src/api/speedtest-db.js";
+import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
-import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 function createMapKv(seed = {}) {
   const data = new Map(Object.entries(seed));
@@ -102,75 +102,47 @@ test("P-11 all: sequential insert at capacity batch-prunes 500 oldest rows and l
   assert.equal(env._rows.some((r) => r.colo === "NEW"), true);
 });
 
-test("P-12 rework2: malformed SETUP_ATTEMPTS states fail closed instead of resetting the lock", async () => {
+test("P-12 cue1946: malformed or contradictory KV attempts state is ignored — D1 is the only counting backend", async () => {
   const cases = [
     "",
     "{}",
     "null",
     "[]",
-    JSON.stringify({ failures: 5 }),
-    JSON.stringify({ failures: "5", windowStart: 0, blockedUntil: 0 }),
-    JSON.stringify({ failures: 1, windowStart: "x", blockedUntil: 0 }),
-    JSON.stringify({ failures: 1, windowStart: 0 }),
+    JSON.stringify({ failures: 5, windowStart: Date.now(), blockedUntil: 0 }),
+    JSON.stringify({ failures: 999, windowStart: Date.now(), blockedUntil: Date.now() + 3600_000 }),
   ];
   let n = 0;
   for (const seed of cases) {
     resetRateLimit();
     n += 1;
     const kv = createMapKv({ SETUP_ATTEMPTS: seed });
-    const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
+    const fake = createSetupD1();
+    const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: "correct-setup-code-9" };
     const res = await handleAdminSetupPost(setupPost(`198.51.101.${n}`, "correct-setup-code-9"), env);
-    assert.equal(res.status, 503, `seed ${JSON.stringify(seed)} must fail closed`);
-    assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, `seed ${JSON.stringify(seed)} must not write a token`);
+    assert.equal(res.status, 200, `KV seed ${JSON.stringify(seed)} must not lock or break D1-gated setup`);
+    assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   }
 });
 
-test("P-12 rework2: attempt log locks even when the single-key counter was overwritten down", async () => {
-  resetRateLimit();
-  const now = Date.now();
-  const seed = { SETUP_ATTEMPTS: JSON.stringify({ failures: 1, windowStart: now, blockedUntil: 0 }) };
-  for (let i = 0; i < 5; i += 1) {
-    seed[`SETUP_ATTEMPT_LOG/${now - i * 1000}-seed-${i}`] = JSON.stringify({ at: now - i * 1000 });
-  }
-  const kv = createMapKv(seed);
-  const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
-  const res = await handleAdminSetupPost(setupPost("198.51.101.50", "correct-setup-code-9"), env);
-  assert.equal(res.status, 429, "log-derived lock refuses even the correct code");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  const wrong = await handleAdminSetupPost(setupPost("198.51.101.51", "wrong-whatever"), env);
-  assert.equal(wrong.status, 429, "already locked: wrong code is refused without recording");
-  const logKeys = [...kv._data.keys()].filter((k) => k.startsWith("SETUP_ATTEMPT_LOG/"));
-  assert.equal(logKeys.length, 5, "locked requests do not append new attempts");
-});
-
-test("P-12 rework2: failures append attempt-log keys and a successful setup clears them", async () => {
-  resetRateLimit();
-  const kv = createMapKv();
-  const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
-  const ip = "198.51.101.60";
-  assert.equal((await handleAdminSetupPost(setupPost(ip, "wrong-1"), env)).status, 403);
-  assert.equal((await handleAdminSetupPost(setupPost(ip, "wrong-2"), env)).status, 403);
-  const logKeys = () => [...kv._data.keys()].filter((k) => k.startsWith("SETUP_ATTEMPT_LOG/"));
-  assert.equal(logKeys().length, 2, "each failure appends one immutable attempt log key");
-  const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
-  assert.equal(ok.status, 200);
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
-  assert.equal(logKeys().length, 0, "successful setup clears the attempt log");
-});
-
-test("P-12 rework2: attempt logs older than the window do not lock", async () => {
+test("P-12 cue1946: KV attempt-log keys neither lock nor grow — failures live only as D1 rows and success clears them", async () => {
   resetRateLimit();
   const now = Date.now();
   const seed = {};
   for (let i = 0; i < 5; i += 1) {
-    const at = now - 16 * 60 * 1000 - i * 1000;
-    seed[`SETUP_ATTEMPT_LOG/${at}-old-${i}`] = JSON.stringify({ at });
+    seed[`SETUP_ATTEMPT_LOG/${now - i * 1000}-seed-${i}`] = JSON.stringify({ at: now - i * 1000 });
   }
   const kv = createMapKv(seed);
-  const env = { SUB_KV: kv, SETUP_CODE: "correct-setup-code-9" };
-  const res = await handleAdminSetupPost(setupPost("198.51.101.70", "correct-setup-code-9"), env);
-  assert.equal(res.status, 200);
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: "correct-setup-code-9" };
+  const ip = "198.51.101.60";
+  assert.equal((await handleAdminSetupPost(setupPost(ip, "wrong-1"), env)).status, 403);
+  assert.equal((await handleAdminSetupPost(setupPost(ip, "wrong-2"), env)).status, 403);
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failures are D1 rows");
+  assert.equal([...kv._data.keys()].filter((k) => k.startsWith("SETUP_ATTEMPT_LOG/")).length, 5, "no KV attempt log is appended");
+  const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
+  assert.equal(ok.status, 200, "five recent KV log keys cannot lock D1-gated setup");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
+  assert.equal(fake._rows.length, 0, "successful setup clears the D1 rows");
 });
 
 test("P-09 rework2: cache key preserves duplicate-parameter order but normalizes distinct names", () => {
@@ -207,18 +179,18 @@ test("P-09 rework2: /sub?n=1&n=2 and ?n=2&n=1 get different bodies, never a shar
   }
 });
 
-test("P-33 rework2: env-configured salt is identical across independent isolate resolutions", async () => {
-  resetHashSaltCache();
-  try {
-    const env = { SUB_TOKEN: "env-token-for-salt" };
-    const first = await resolveHashSalt(env);
-    resetHashSaltCache();
-    const second = await resolveHashSalt({ SUB_TOKEN: "env-token-for-salt" });
-    assert.equal(first, "env-token-for-salt");
-    assert.equal(second, first);
-    const preferred = await resolveHashSalt({ SUB_TOKEN: "env-token-for-salt", IP_HASH_SALT: "configured-salt-value" });
-    assert.equal(preferred, "configured-salt-value");
-  } finally {
-    resetHashSaltCache();
-  }
+test("P-33 cue1946: env-configured salt is identical across independent resolutions and forked KV seeds", async () => {
+  const first = await resolveHashSalt({ SUB_TOKEN: "env-token-for-salt" });
+  const second = await resolveHashSalt({
+    SUB_TOKEN: "env-token-for-salt",
+    SUB_KV: createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-0123456789xxxx" }),
+  });
+  assert.equal(first, "env-token-for-salt");
+  assert.equal(second, first);
+  const preferred = await resolveHashSalt({
+    SUB_TOKEN: "env-token-for-salt",
+    IP_HASH_SALT: "configured-salt-value",
+    SUB_KV: createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "fork-0123456789xxxx" }),
+  });
+  assert.equal(preferred, "configured-salt-value", "IP_HASH_SALT wins over SUB_TOKEN and over any KV value");
 });

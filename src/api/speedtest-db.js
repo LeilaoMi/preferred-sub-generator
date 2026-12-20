@@ -42,29 +42,14 @@ export function clampOptions({ days, limit } = {}) {
 }
 
 // 加盐：IPv4 只有 43 亿个，不加盐的 SHA-256 前缀可以穷举反查出访客 IP。
-// 盐取 IP_HASH_SALT，没配就用已有的 SUB_TOKEN（部署者私有、别人拿不到）；
-// 两者都没有时只能用 bootstrap 预置进 KV 的共享盐（部署脚本生成并回读确认后写入），
-// 运行时绝不自铸随机盐——未确认与其它 isolate 同一把盐就落库，哈希不可比（P-33 all 单）。
+// P-33 硬保证（Cue 1946 收口）：盐只认部署级环境变量——IP_HASH_SALT 没配就用 SUB_TOKEN
+// （部署者私有、别人拿不到）。两者都是部署时固定的 Pages 环境变量，所有 isolate / PoP
+// 读到的都是同一把，不存在分叉可能。KV 预置盐不再被运行时读取：KV 是最终一致存储、
+// 没有 CAS，「在某个 PoP 回读到了同一把」证明不了另一个 PoP 读到同一把，拿它落库的
+// 哈希可能不可比。两样环境盐都没有时直接拒绝（调用方回 503、不落库），绝不自铸随机盐——
+// 自铸盐只在本 isolate 成立，与别处存下的哈希不可比。
 export function hashSalt(env = {}) {
   return String(env?.IP_HASH_SALT || env?.SUB_TOKEN || "");
-}
-
-export const KV_HASH_SALT_KEY = "SPEEDTEST_CLIENT_HASH_SALT";
-// 缓存盐只在短 TTL 内复用，到期回 KV 回读：冷启动并发写出的盐在 KV 传播后收敛到同一把，
-// 不让某个 isolate 长期抱着自己生成、与别人不同的盐。
-export const HASH_SALT_CACHE_TTL_MS = 60_000;
-let isolateSalt = "";
-let isolateSaltExpiresAt = 0;
-let saltResolvePromise = null;
-
-export function resetHashSaltCache() {
-  isolateSalt = "";
-  isolateSaltExpiresAt = 0;
-  saltResolvePromise = null;
-}
-
-function isUsableSalt(value) {
-  return typeof value === "string" && value.length >= 16;
 }
 
 function hashSaltUnavailable(error) {
@@ -74,44 +59,10 @@ function hashSaltUnavailable(error) {
   return err;
 }
 
-async function resolveSaltViaKv(env, now) {
-  const kv = env?.SUB_KV;
-  // 无 KV 绑定时无法与其它 isolate 协调出同一把盐：宁可拒绝本次反馈（调用方回 503），也不生成
-  // 只在本 isolate 成立的随机盐长期缓存——那样与别处存下的哈希不可比。
-  if (!kv || typeof kv.get !== "function") throw hashSaltUnavailable();
-  let stored;
-  try {
-    stored = await kv.get(KV_HASH_SALT_KEY);
-  } catch (error) {
-    // 已有缓存盐时沿用它（同一把 KV 盐的历史值），不因一次回读失败改盐或拒绝；
-    // 从未建立过缓存盐则无共享盐可用，直接拒绝。
-    if (isolateSalt) return isolateSalt;
-    throw hashSaltUnavailable(error);
-  }
-  if (isUsableSalt(stored)) {
-    isolateSalt = stored;
-    isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
-    return stored;
-  }
-  // KV 里没有共享盐（未预置或不可用）：拒绝本次请求，绝不在本 isolate 自铸随机盐。
-  // 自铸盐哪怕写后回读「确认」过，另一 isolate 在回读后写入的盐仍会把它变成过期值——
-  // 两把盐各自落库的哈希不可比。共享盐的产生收归部署时 bootstrap（生成→写入→回读确认）。
-  throw hashSaltUnavailable();
-}
-
-// P-33 all 单：盐只有两个来源——环境变量（IP_HASH_SALT/SUB_TOKEN）或 KV 里 bootstrap 预置的共享盐。
-// 运行时只读不铸：KV 缺盐/读失败（无缓存）一律拒绝（调用方回 503、不落库），分歧从源头消除；
-// 短 TTL 只是省回读次数，缓存值永远来自 KV 读到的那一把。未预置盐的部署请先跑 bootstrap 或直接配 IP_HASH_SALT。
-export async function resolveHashSalt(env = {}, now = Date.now()) {
+export async function resolveHashSalt(env = {}) {
   const configured = hashSalt(env);
   if (configured) return configured;
-  if (isolateSalt && now < isolateSaltExpiresAt) return isolateSalt;
-  if (!saltResolvePromise) {
-    saltResolvePromise = resolveSaltViaKv(env, now).finally(() => {
-      saltResolvePromise = null;
-    });
-  }
-  return saltResolvePromise;
+  throw hashSaltUnavailable();
 }
 
 // 手动维护/测试用：按年龄 + 行数上限修剪（NOT IN 子查询在满表时约读全表，只适合低频手动调用）。
