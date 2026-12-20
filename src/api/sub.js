@@ -7,7 +7,7 @@ import { generateLoonSubscription } from "../generator/loon.js";
 import { generateStashSubscription } from "../generator/stash.js";
 import { requireReadAuth } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
-import { cachedTextResponse, jsonResponse, privateTextResponse, unauthorizedResponse } from "../utils/response.js";
+import { cachedTextResponse, jsonResponse, matchPublicEdgeCache, privateTextResponse, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { formatEdgeNodeName } from "../utils/colo.js";
 import { loadIpScores, normalizeIsp } from "./ip-feedback.js";
 import { applySnapshotFallback, CN_COMMUNITY_KEY, CN_VERIFIED_KEY, readSnapshot, snapshotList } from "./cn-verified.js";
@@ -91,6 +91,17 @@ export function inferTypeFromUa(userAgent) {
   if (ua.includes("v2rayng") || ua.includes("v2ray")) return "v2rayng";
   return null;
 }
+
+const TRANSPORT_ONLY_TYPES = ["grpc", "tcp", "h2", "http", "httpupgrade", "xhttp", "splithttp", "quic", "kcp"];
+
+// 旧链接里 type= 可能是传输方式（grpc/tcp），不是订阅格式：这种情况按 UA 推断格式，传输方式交给后面的 ws 校验报清楚的错。
+// 缓存键也用这个解析结果，保证 UA 推断出的不同格式不会共享同一份缓存正文（另有 Vary: User-Agent 兜底）。
+export function resolveSubType(url, request) {
+  const rawTypeParam = url.searchParams.get("type");
+  const transportOnly = rawTypeParam && !url.searchParams.get("net") && TRANSPORT_ONLY_TYPES.includes(rawTypeParam.toLowerCase());
+  const explicitType = transportOnly ? null : rawTypeParam;
+  return (explicitType || inferTypeFromUa(request?.headers?.get?.("user-agent")) || "vless").toLowerCase();
+}
 function base64Encode(text) {
   if (typeof btoa === "function") {
     return btoa(unescape(encodeURIComponent(text)));
@@ -148,7 +159,35 @@ async function edgeSnapshotResponse(env, isp) {
 
 export async function handleSub(request, env) {
   const url = new URL(request.url);
-  if (!isEdgetunnelProbe(url, request)) return buildSub(request, env, url, false);
+  if (!isEdgetunnelProbe(url, request)) {
+    // P-09 复审：普通公开响应不再只靠 Cache-Control 头碰运气。先以公开身份定缓存键（键内含解析后的订阅格式与 cf colo），
+    // Cache API 显式 match/put（与 edgetunnel 旁路同一机制）；限流仍在命中前计数，变参请求必然未命中并走限流。
+    let auth = null;
+    try {
+      auth = await requireReadAuth(request, env);
+    } catch {
+      auth = null;
+    }
+    if (auth?.public) {
+      const readRate = checkRateLimit(request, { keyPrefix: "sub-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
+      if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
+      const cacheKey = publicCacheKey(request, {
+        extras: { __type: resolveSubType(url, request), __cfcolo: String(request.cf?.colo || "") },
+      });
+      const hit = await matchPublicEdgeCache(cacheKey);
+      if (hit) return hit;
+      const response = await buildSub(request, env, url, false, { skipAnonReadRateLimit: true });
+      if (response?.ok && String(response.headers.get("Cache-Control") || "").startsWith("public")) {
+        await putPublicEdgeCache(cacheKey, response);
+      }
+      return response;
+    }
+    return buildSub(request, env, url, false);
+  }
+
+  // P-09 复审：edgetunnel 旁路同样计入匿名读限流（命中缓存也计数），改 n/colo 等参数反复请求不会绕开限流。
+  const edgeRate = checkRateLimit(request, { keyPrefix: "sub-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
+  if (!edgeRate.allowed) return jsonResponse({ error: edgeRate.error }, edgeRate.status);
 
   const cache = typeof caches !== "undefined" ? caches.default : null;
   const edgeIsp = ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP);
@@ -175,6 +214,7 @@ export async function handleSub(request, env) {
     try {
       const cached = new Response(response.clone().body, response);
       cached.headers.set("Cache-Control", `public, max-age=${EDGE_CACHE_SECONDS}`);
+      cached.headers.set("Vary", "User-Agent");
       await cache.put(cacheKey, cached);
     } catch {
       // 忽略缓存写入失败
@@ -183,20 +223,18 @@ export async function handleSub(request, env) {
   return response;
 }
 
-async function buildSub(request, env, url, edgeProbe) {
+async function buildSub(request, env, url, edgeProbe, options = {}) {
   const auth = edgeProbe ? { authorized: true } : await requireReadAuth(request, env);
   if (!auth.authorized) return unauthorizedResponse();
-  // P-09: 公开模式匿名读加限流（60 次/分/isolate，给订阅客户端留余量）；edgetunnel 旁路走边缘缓存，不重复限流。
-  if (!edgeProbe && auth.public) {
+  // P-09: 公开模式匿名读加限流（60 次/分/isolate，给订阅客户端留余量）。
+  // 普通路径的限流已在 handleSub 命中缓存前计过一次（skipAnonReadRateLimit），避免同一请求计两次；
+  // edgetunnel 旁路在 handleSub 入口同样计入这只桶。
+  if (!edgeProbe && auth.public && !options.skipAnonReadRateLimit) {
     const readRate = checkRateLimit(request, { keyPrefix: "sub-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
     if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
   }
 
-  // 旧链接里 type= 可能是传输方式（grpc/tcp），不是订阅格式：这种情况按 UA 推断格式，传输方式交给后面的 ws 校验报清楚的错
-  const rawTypeParam = url.searchParams.get("type");
-  const transportOnly = rawTypeParam && !url.searchParams.get("net") && ["grpc", "tcp", "h2", "http", "httpupgrade", "xhttp", "splithttp", "quic", "kcp"].includes(rawTypeParam.toLowerCase());
-  const explicitType = transportOnly ? null : rawTypeParam;
-  const type = edgeProbe ? "base64" : (explicitType || inferTypeFromUa(request.headers.get("user-agent")) || "vless").toLowerCase();
+  const type = edgeProbe ? "base64" : resolveSubType(url, request);
   const explicitMode = url.searchParams.get("mode");
   // 2026-10-12：mode 只支持 sample。cidr 已删除（实测证伪），显式拒绝比静默忽略诚实。
   if (explicitMode && explicitMode !== "sample") {
@@ -345,10 +383,11 @@ async function buildSub(request, env, url, edgeProbe) {
     return jsonResponse(errorPayload("NO_AVAILABLE_NODES", "No available nodes"), 503);
   }
 
-  // P-09: 公开模式（匿名）响应允许边缘缓存 600 秒，带 token 的响应保持 private 不缓存。
+  // P-09：公开模式（匿名）响应允许边缘缓存 600 秒并带 Vary: User-Agent（格式可由 UA 推断），
+  // 实际入缓存由 handleSub 的 Cache API put 完成；带 token 的响应保持 private 不缓存。
   const respond = (text, contentType, filename) => (
     !edgeProbe && auth.public
-      ? cachedTextResponse(text, contentType, subscriptionHeaders(filename))
+      ? cachedTextResponse(text, contentType, { ...subscriptionHeaders(filename), Vary: "User-Agent" })
       : privateTextResponse(text, contentType, subscriptionHeaders(filename))
   );
 

@@ -1,7 +1,7 @@
 import { requireAuthAsync } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
 import { jsonResponse } from "../utils/response.js";
-import { ensureD1Schema, hashClientIp, hashSalt } from "./speedtest-db.js";
+import { ensureD1Schema, hashClientIp, resolveHashSalt } from "./speedtest-db.js";
 
 const FEEDBACK_KEY = "IP_FEEDBACK";
 // GitHub Actions 借 Globalping 国内三网探针自动实测的结果（scripts/china-probe.js 写入）
@@ -372,7 +372,7 @@ export async function handleIpFeedbackPost(request, env) {
   if (!raw || raw.length === 0) return jsonResponse({ error: "results must be a non-empty array" }, 400);
   if (raw.length > MAX_RESULTS) return jsonResponse({ error: `Too many results (max ${MAX_RESULTS})` }, 400);
 
-  const clientHash = await hashClientIp(getClientIp(request), hashSalt(env));
+  const clientHash = await hashClientIp(getClientIp(request), await resolveHashSalt(env));
   const at = new Date().toISOString();
   const entries = raw
     .map((item) => normalizeEntry({ ...item, at, clientHash }))

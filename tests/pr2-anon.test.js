@@ -45,7 +45,11 @@ function createFakeD1(seedRows = []) {
   let seq = rows.reduce((max, r) => Math.max(max, r.id || 0), 0);
   const db = {
     prepare(sql) {
-      const applyCap = () => { if (rows.length > 5000) rows.splice(0, rows.length - 5000); };
+      const applyCap = () => {
+        const match = /LIMIT\s+(\d+)/.exec(sql);
+        const cap = match ? Number(match[1]) : 5000;
+        if (rows.length > cap) rows.splice(0, rows.length - cap);
+      };
       return {
         bind: (...args) => ({
           async run() {

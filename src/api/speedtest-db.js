@@ -50,32 +50,36 @@ export function hashSalt(env = {}) {
 
 export const KV_HASH_SALT_KEY = "SPEEDTEST_CLIENT_HASH_SALT";
 let isolateSalt = "";
+let saltResolvePromise = null;
 let unsaltedWarned = false;
 
 export function resetHashSaltCache() {
   isolateSalt = "";
+  saltResolvePromise = null;
   unsaltedWarned = false;
 }
 
-// P-33: IP_HASH_SALT 与 SUB_TOKEN 都没配时不再用空盐。
-// 优先读 KV 里已存的随机盐；没有就生成一把（部署者可再把 KV 里的值抄成正式的 IP_HASH_SALT 环境变量）。
-// 并发首写时不同 isolate 可能生成不同盐，以最后写入 KV 的为准，其余 isolate 本地缓存的盐只影响哈希分组细节，不影响保密性。
-export async function resolveHashSalt(env = {}) {
-  const configured = hashSalt(env);
-  if (configured) return configured;
-  if (isolateSalt) return isolateSalt;
+function randomHashSalt() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  if (typeof crypto?.getRandomValues !== "function") return "";
+  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function isUsableSalt(value) {
+  return typeof value === "string" && value.length >= 16;
+}
+
+async function resolveSaltViaKv(env) {
   try {
     const stored = await env?.SUB_KV?.get(KV_HASH_SALT_KEY);
-    if (typeof stored === "string" && stored.length >= 16) {
+    if (isUsableSalt(stored)) {
       isolateSalt = stored;
       return stored;
     }
   } catch {
     // KV 读不到时用本次生成的本地盐
   }
-  const generated = typeof crypto?.randomUUID === "function"
-    ? crypto.randomUUID()
-    : Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
+  const generated = randomHashSalt();
   if (!generated) {
     if (!unsaltedWarned) {
       unsaltedWarned = true;
@@ -89,16 +93,39 @@ export async function resolveHashSalt(env = {}) {
   } catch {
     // KV 写失败时仍用本地随机盐，至少本 isolate 内不裸奔
   }
+  try {
+    // 写后回读一次：并发冷启动下若 KV 里已是另一把盐，以 KV 为准收敛，避免各 isolate 长期用不同盐分组。
+    const storedAgain = await env?.SUB_KV?.get(KV_HASH_SALT_KEY);
+    if (isUsableSalt(storedAgain) && storedAgain !== generated) {
+      isolateSalt = storedAgain;
+      return storedAgain;
+    }
+  } catch {
+    // 回读失败时保留本地盐
+  }
   return generated;
 }
 
-export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString()) {
+// P-33 复审：并发首调共享同一次解析（同 isolate 内只生成一把盐）；KV 故障期间新 isolate 的盐仍可能不同，
+// 要跨 isolate 硬一致请直接配置 IP_HASH_SALT 环境变量。
+export async function resolveHashSalt(env = {}) {
+  const configured = hashSalt(env);
+  if (configured) return configured;
+  if (isolateSalt) return isolateSalt;
+  if (!saltResolvePromise) saltResolvePromise = resolveSaltViaKv(env);
+  const salt = await saltResolvePromise;
+  if (!isolateSalt) saltResolvePromise = null;
+  return salt;
+}
+
+export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString(), maxRows = SPEED_FEEDBACK_MAX_ROWS) {
+  const cap = Number.isInteger(maxRows) && maxRows > 0 ? maxRows : SPEED_FEEDBACK_MAX_ROWS;
   const nowMs = Date.parse(nowIso);
   const baseMs = Number.isFinite(nowMs) ? nowMs : Date.now();
   const cutoff = new Date(baseMs - SPEED_FEEDBACK_RETENTION_DAYS * 24 * 60 * 60 * 1000).toISOString();
   await db.prepare("DELETE FROM speed_feedback WHERE created_at < ?").bind(cutoff).run();
   await db
-    .prepare(`DELETE FROM speed_feedback WHERE id NOT IN (SELECT id FROM speed_feedback ORDER BY id DESC LIMIT ${SPEED_FEEDBACK_MAX_ROWS})`)
+    .prepare(`DELETE FROM speed_feedback WHERE id NOT IN (SELECT id FROM speed_feedback ORDER BY id DESC LIMIT ${cap})`)
     .run();
 }
 
@@ -114,15 +141,13 @@ export function isD1(env) {
 export async function insertFeedback(env, entry) {
   if (isD1(env)) {
     await ensureD1Schema(env.SPEED_DB);
+    // P-11 复审：先清理后插入。清理只保留上限减一的行，本次插入后必然不超过上限；
+    // 清理失败直接向上抛错、本次一条都不落库，不再吞异常后报假成功。调用方据此回 503。
+    await pruneSpeedFeedback(env.SPEED_DB, entry.at, SPEED_FEEDBACK_MAX_ROWS - 1);
     await env.SPEED_DB
       .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null)
       .run();
-    try {
-      await pruneSpeedFeedback(env.SPEED_DB, entry.at);
-    } catch (error) {
-      console.warn(`speed feedback prune failed: ${error?.message || error}`);
-    }
     return "d1";
   }
 

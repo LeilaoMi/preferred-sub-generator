@@ -53,7 +53,14 @@ export async function handleSpeedtestFeedbackPost(request, env) {
       return jsonResponse({ ok: true, storage: "skipped", note: "未绑定 D1，匿名测速结果不落库" }, 202);
     }
   }
-  const storage = await insertFeedback(env, entry);
+  let storage;
+  try {
+    storage = await insertFeedback(env, entry);
+  } catch (error) {
+    // P-11 复审：落库失败（含 D1 清理失败）不再报成功，明确回 503；清理失败时本次未插入任何行。
+    console.warn(`speed feedback insert failed: ${error?.message || error}`);
+    return jsonResponse({ ok: false, error: "测速反馈保存失败，请稍后重试" }, 503);
+  }
 
   return jsonResponse({
     ok: true,

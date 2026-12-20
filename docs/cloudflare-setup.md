@@ -36,18 +36,18 @@
 |---|---|
 | `SUB_TOKEN` | 管理 token |
 | `SUB_READ_TOKEN` | 只读 token |
-| `SUB_PUBLIC` | 设 `0` 关闭匿名订阅；同时设仓库变量 `vars.SUB_PUBLIC`，部署时 bootstrap 会写进运行时配置的 `[vars]` 防被清 |
-| `SETUP_CODE` | 开启 `/setup.html` 网页设置管理 token（至少 8 位，建议 16 位以上；错 5 次锁 15 分钟，计数存在 KV） |
+| `SUB_PUBLIC` | 设 `0` 关闭匿名订阅；以仓库变量 `vars.SUB_PUBLIC` 为持久来源，部署时 bootstrap 写进运行时配置的 `[vars]` 并随部署生效，Pages 仪表盘变量仅作同值镜像 |
+| `SETUP_CODE` | 开启 `/setup.html` 网页设置管理 token（至少 8 位，建议 16 位以上；错 5 次锁 15 分钟，计数存在 KV（读/写异常时设置请求直接回 503 拒绝）） |
 
 注意：
 
 - 改完变量需要重新部署才生效（push 到 `main`，或在 Actions 手动运行 **Deploy to Cloudflare Pages**）。
-- 部署使用仓库里的 `wrangler.toml`，它是 Pages 项目配置的唯一来源，绑定（KV、D1）以文件为准。文件里没有 `[vars]`，控制台中的明文变量可能在部署时被清除，加密变量不受影响，因此建议所有变量都以「机密 / Secret」类型添加。例外是 `SUB_PUBLIC`：部署工作流把它从仓库变量 `vars.SUB_PUBLIC` 传给 bootstrap，渲染进运行时 `wrangler.toml` 的 `[vars]`，所以关匿名订阅时两处都要设（Pages 变量 + 仓库变量同值）。
+- 部署使用仓库里的 `wrangler.toml`，它是 Pages 项目配置的唯一来源，绑定（KV、D1）以文件为准。文件里没有 `[vars]`，控制台中的明文变量可能在部署时被清除，加密变量不受影响，因此建议所有变量都以「机密 / Secret」类型添加。例外是 `SUB_PUBLIC`：部署工作流把它从仓库变量 `vars.SUB_PUBLIC` 传给 bootstrap，渲染进运行时 `wrangler.toml` 的 `[vars]`，所以关闭匿名订阅时以仓库变量为准（Pages 仪表盘变量如设置须与仓库变量同值，且只设仪表盘明文变量会被部署清除）。
 - 如果发现部署后管理 token 失效，可以改用 `/setup.html` 把管理 token 的哈希存进 KV，KV 不受重新部署影响。
 
 ## 4. D1（可选）
 
-D1 用于保存浏览器测速反馈（`speed_feedback` 表）和逐 IP 实测回传（`ip_feedback` 表），支持 `/admin.html` 的按天趋势。未绑定时自动回退 KV（各保留最近 500 条），并且匿名的浏览器测速不会落库。绑定 D1 时测速表每次写入顺带清理：只保留最近 90 天、最多 5000 行，匿名回测限流 3 次/分钟（单 isolate 内存计数，硬限流请另加 Zone/WAF 规则）。
+D1 用于保存浏览器测速反馈（`speed_feedback` 表）和逐 IP 实测回传（`ip_feedback` 表），支持 `/admin.html` 的按天趋势。未绑定时自动回退 KV（各保留最近 500 条），并且匿名的浏览器测速不会落库。绑定 D1 时测速表每次写入前先清理（清理失败则本次不落库并回 503）：只保留最近 90 天、最多 5000 行，匿名回测限流 3 次/分钟（单 isolate 内存计数，硬限流请另加 Zone/WAF 规则）。
 
 自动创建失败时，先确认 Actions 使用的令牌带有「账户 → D1 → 编辑」权限；补上权限后重新运行 **Deploy to Cloudflare Pages**，`cf-bootstrap.js` 会找到或创建数据库，并在 `wrangler.toml` 中写入 `SPEED_DB` 绑定。
 

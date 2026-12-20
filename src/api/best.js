@@ -1,6 +1,6 @@
 import { requireReadAuth } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
-import { jsonResponse, unauthorizedResponse } from "../utils/response.js";
+import { jsonResponse, matchPublicEdgeCache, publicCacheKey, putPublicEdgeCache, unauthorizedResponse } from "../utils/response.js";
 import { readBestIpsVersion } from "./kv.js";
 import { loadIpScores } from "./ip-feedback.js";
 import { filterNodesByColo, parseColoFilter, orderNodesByMeasurement } from "./node-filter.js";
@@ -16,6 +16,16 @@ export async function handleBest(request, env) {
   if (auth.public) {
     const readRate = checkRateLimit(request, { keyPrefix: "best-anon-read", maxAttempts: 60, windowMs: 60_000, blockMs: 60_000 });
     if (!readRate.allowed) return jsonResponse({ error: readRate.error }, readRate.status);
+  }
+
+  // P-09 复审：公开响应除 Cache-Control 头外显式走 Cache API match/put；
+  // 键含全部查询参数与 cf colo（colo=AUTO 时正文随请求机房变化），凭据参数已剔除。
+  const cacheKey = auth.public
+    ? publicCacheKey(request, { extras: { __cfcolo: String(request.cf?.colo || "") } })
+    : null;
+  if (cacheKey) {
+    const hit = await matchPublicEdgeCache(cacheKey);
+    if (hit) return hit;
   }
 
   const url = new URL(request.url);
@@ -51,7 +61,7 @@ export async function handleBest(request, env) {
       }
     : undefined;
 
-  return jsonResponse({
+  const response = jsonResponse({
     nodes: slice,
     total: filtered.nodes.length,
     version: version || "current",
@@ -59,4 +69,6 @@ export async function handleBest(request, env) {
     ...(droppedUnreachable > 0 ? { droppedUnreachable } : {}),
     ...(filterInfo ? { filter: filterInfo } : {}),
   }, 200, auth.public ? { "Cache-Control": "public, max-age=60" } : { "Cache-Control": "private, no-store" });
+  if (cacheKey && response.ok) await putPublicEdgeCache(cacheKey, response);
+  return response;
 }
