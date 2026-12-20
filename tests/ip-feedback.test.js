@@ -20,6 +20,7 @@ function createEnv(extra = {}) {
 
   return {
     SUB_TOKEN: "secret-token",
+    IP_HASH_SALT: "test-salt-0123456789abcdef",
     SUB_READ_TOKEN: "read-token",
     VLESS_UUID: "11111111-1111-4111-8111-111111111111",
     VLESS_SNI: "example.com",

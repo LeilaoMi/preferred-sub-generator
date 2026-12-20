@@ -79,11 +79,18 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
             }
-            if (sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) {
-              const inWindow = rows.filter((r) => r.at > args[0] && r.at > 0).length;
-              if (inWindow >= args[1]) return { success: true, meta: { changes: 0 } };
-              const deleted = rows.length;
-              rows.length = 0;
+            if (sql.startsWith("DELETE FROM setup_failures WHERE") && sql.includes("(SELECT COUNT(*)")) {
+              // 新口径：args=[windowStart, placeholderAt, windowStart, max]，只删窗口内正行 + 本次占位行。
+              const [windowStart, placeholderAt, , maxFailures] = args;
+              const inWindow = rows.filter((r) => r.at > windowStart && r.at > 0).length;
+              if (inWindow >= maxFailures) return { success: true, meta: { changes: 0 } };
+              let deleted = 0;
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                if ((rows[i].at > windowStart && rows[i].at > 0) || rows[i].at === placeholderAt) {
+                  rows.splice(i, 1);
+                  deleted += 1;
+                }
+              }
               return { success: true, meta: { changes: deleted } };
             }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {

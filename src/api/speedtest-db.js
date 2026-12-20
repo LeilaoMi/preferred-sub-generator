@@ -48,8 +48,17 @@ export function clampOptions({ days, limit } = {}) {
 // 没有 CAS，「在某个 PoP 回读到了同一把」证明不了另一个 PoP 读到同一把，拿它落库的
 // 哈希可能不可比。两样环境盐都没有时直接拒绝（调用方回 503、不落库），绝不自铸随机盐——
 // 自铸盐只在本 isolate 成立，与别处存下的哈希不可比。
+// Cue 2008：候选盐先 trim，只有长度 ≥16 才可用——空白/过短的 IP_HASH_SALT 视为未配置，
+// 不覆盖有效的 SUB_TOKEN；SUB_TOKEN 兜底同样要求 trim 后 ≥16，两处都不达标就没有可用盐。
+const MIN_HASH_SALT_LENGTH = 16;
+
+function usableHashSalt(value) {
+  const trimmed = String(value || "").trim();
+  return trimmed.length >= MIN_HASH_SALT_LENGTH ? trimmed : "";
+}
+
 export function hashSalt(env = {}) {
-  return String(env?.IP_HASH_SALT || env?.SUB_TOKEN || "");
+  return usableHashSalt(env?.IP_HASH_SALT) || usableHashSalt(env?.SUB_TOKEN);
 }
 
 function hashSaltUnavailable(error) {

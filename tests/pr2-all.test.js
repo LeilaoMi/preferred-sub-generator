@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { resetRateLimit } from "../src/security/rate-limit.js";
 import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
+import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
 import { handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
@@ -228,6 +229,41 @@ test("P-33 cue1946: forked KV salts are ignored — only the deployment env salt
   assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt-0123456789" }), "token-salt-0123456789");
 });
 
+test("P-33 cue2008: blank/short IP_HASH_SALT never overrides a usable SUB_TOKEN; only trimmed >=16-char values resolve", async () => {
+  const tokenSalt = "token-salt-0123456789";
+  assert.equal(await resolveHashSalt({ IP_HASH_SALT: "x", SUB_TOKEN: tokenSalt }), tokenSalt, "a 1-char salt must not override the valid token salt");
+  assert.equal(await resolveHashSalt({ IP_HASH_SALT: "   ", SUB_TOKEN: tokenSalt }), tokenSalt, "a blank salt must not override the valid token salt");
+  assert.equal(await resolveHashSalt({ IP_HASH_SALT: "  deployment-salt-0123456789  " }), "deployment-salt-0123456789", "the trimmed value is the salt");
+  await assert.rejects(() => resolveHashSalt({ IP_HASH_SALT: "short", SUB_TOKEN: "also-short" }), /hash salt unavailable/);
+  await assert.rejects(() => resolveHashSalt({ IP_HASH_SALT: "   ", SUB_TOKEN: "   " }), /hash salt unavailable/);
+});
+
+test("P-33 cue2008: same client IP stores identical hash through speedtest and ip-feedback handlers", async () => {
+  resetRateLimit();
+  const salt = "shared-handler-salt-0123456789";
+  const ip = "203.0.113.222";
+  const speedEnv = { ...createEstimateD1([]), IP_HASH_SALT: salt };
+  const speedRes = await handleSpeedtestFeedbackPost(new Request("https://example.com/api/speedtest-feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": ip },
+    body: JSON.stringify({ speedMbps: 10, colo: "SIN" }),
+  }), speedEnv);
+  assert.equal(speedRes.status, 200);
+  const speedHash = speedEnv._rows.at(-1)?.client_hash;
+  assert.ok(speedHash, "speedtest handler stored a client hash");
+  const ipKv = createMapKv();
+  const ipToken = "ip-feedback-token-0123456789";
+  const ipRes = await handleIpFeedbackPost(new Request("https://example.com/api/ip-feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": ip, Authorization: `Bearer ${ipToken}` },
+    body: JSON.stringify({ results: [{ address: "1.2.3.4", port: 443, colo: "SIN", rtt: 23 }] }),
+  }), { SUB_KV: ipKv, SUB_TOKEN: ipToken, IP_HASH_SALT: salt });
+  assert.equal(ipRes.status, 200);
+  const stored = JSON.parse(ipKv._data.get("IP_FEEDBACK"));
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].clientHash, speedHash, "both handlers hash the same client IP with the same deployment salt");
+});
+
 // 估计守卫假 D1：守卫按 MAX(id)-MIN(id)+1 估计行数求值（args[6] 为上限，与真实 SQL 同形），
 // 批量修剪按 id 升序删最旧前缀——与 insertFeedback 的两条语句逐字对应。
 function createEstimateD1(seedRows) {
@@ -371,7 +407,7 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
   const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = origPrepare(sql);
-    if (!sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) return stmt;
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE ((")) return stmt;
     return {
       run: stmt.run,
       bind: (...args) => {
@@ -394,15 +430,15 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and clear bloc
   for (let i = 0; i < 200 && !clearHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
   try {
     assert.ok(clearHeld, "the correct-code request should be holding at the conditional clear");
-    // token 已在本 isolate 写进 KV（写在清表之前）：同 isolate 的新请求会先看到 setupLocked，
-    // 而看不到该 KV 写的另一 isolate 的第 5 次错误照样落进共享 D1——直接落行模拟那一笔。
+    // token 写在清表之后（Cue 2008 顺序）：清表被拦下时 token 还没写，另一 isolate 的
+    // 第 5 次错误直接落进共享 D1 模拟那一笔。
     fake._rows.push({ at: Date.now() });
   } finally {
     releaseClear();
   }
   const correctRes = await correctPromise;
   assert.equal(correctRes.status, 429, "conditional clear must refuse to wipe a just-locked window");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the mid-flight token write is rolled back when the clear is refused");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is written when the clear refuses (the put is after the clear)");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused clear");
 });
 
@@ -416,7 +452,7 @@ test("P-12 cue1946: without a SPEED_DB binding setup fails closed (503) for wron
   assert.equal(kv._data.has("SETUP_ATTEMPTS"), false, "no KV attempts state is written as a counting fallback");
 });
 
-test("P-12 cue1946: token KV put failure preserves failure rows (clear runs after the put) and the same correct code recovers", async () => {
+test("P-12 cue2008: token KV put failure restores failure rows from the pre-clear snapshot and the same correct code recovers", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -429,18 +465,23 @@ test("P-12 cue1946: token KV put failure preserves failure rows (clear runs afte
     if (key === KV_ADMIN_TOKEN_KEY && failPut) throw new Error("kv put boom");
     return origPut(key, value);
   };
+  // Cue 2008 故障注入：回滚删除若被调用会抛错——新顺序下写 token 失败走恢复行分支，根本不调 delete。
+  let deleteAttempts = 0;
+  kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(res.status, 503);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows survive a token-put failure: the clear never ran, count is not lost");
+  assert.equal(deleteAttempts, 0, "no rollback delete is needed on the token-put failure path");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 2, "failure rows are restored from the pre-clear snapshot after a token-put failure");
   failPut = false;
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.length, 0, "successful retry clears the rows");
+  assert.equal(deleteAttempts, 0, "the success path never deletes the token either");
 });
 
-test("P-12 cue1946: 5th wrong code landing during the token put rolls the token back and refuses (429)", async () => {
+test("P-12 cue2008: 5th wrong code landing during the token put loses at the clear linearization point (200)", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -458,12 +499,12 @@ test("P-12 cue1946: 5th wrong code landing during the token put rolls the token 
     return origPut(key, value);
   };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
-  assert.equal(res.status, 429, "the lock that landed mid-put wins at the conditional clear");
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the mid-put token write is rolled back, not left effective");
-  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives the refused clear");
+  assert.equal(res.status, 200, "the clear linearized issuance before the put; a lock forming after it cannot retroactively refuse");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token stands: issuance was decided at the clear, before the put");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the late wrong code is the first failure row of the new window");
 });
 
-test("P-12 cue1946: conditional-clear D1 failure rolls the token back (503) and keeps failure rows", async () => {
+test("P-12 cue2008: conditional-clear D1 failure never writes the token (503) and keeps failure rows, even if KV delete would throw", async () => {
   resetRateLimit();
   const kv = createMapKv();
   const fake = createSetupD1();
@@ -472,7 +513,7 @@ test("P-12 cue1946: conditional-clear D1 failure rolls the token back (503) and 
   const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = origPrepare(sql);
-    if (!sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) return stmt;
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE ((")) return stmt;
     return {
       run: stmt.run,
       bind: (...args) => {
@@ -481,10 +522,69 @@ test("P-12 cue1946: conditional-clear D1 failure rolls the token back (503) and 
       },
     };
   };
+  let deleteAttempts = 0;
+  kv.delete = async () => { deleteAttempts += 1; throw new Error("kv delete boom"); };
   const res = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(res.status, 503);
-  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is left effective when the clear cannot be confirmed");
+  assert.equal(deleteAttempts, 0, "no rollback delete is attempted: the token was never written");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token exists when the clear cannot be confirmed");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the pre-existing failure row is not lost");
+});
+
+test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-read throws", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
+  }
+  let throwReads = false;
+  let clearSeen = false;
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (sql.startsWith("SELECT at FROM setup_failures")) {
+      return {
+        run: stmt.run,
+        bind: (...args) => {
+          const bound = stmt.bind(...args);
+          return {
+            run: bound.run,
+            all: async () => {
+              if (throwReads) throw new Error("d1 re-read boom");
+              return bound.all();
+            },
+          };
+        },
+      };
+    }
+    if (sql.startsWith("DELETE FROM setup_failures WHERE ((")) {
+      return {
+        run: stmt.run,
+        bind: (...args) => {
+          const bound = stmt.bind(...args);
+          return {
+            run: async () => {
+              // 第 5 条错误在 claim 与清表执行之间落库（另一 isolate 的并发错码），清表须拒
+              fake._rows.push({ at: Date.now() });
+              const result = await bound.run();
+              clearSeen = true;
+              throwReads = true;
+              return result;
+            },
+            all: bound.all,
+          };
+        },
+      };
+    }
+    return stmt;
+  };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(clearSeen, true, "the conditional clear ran and refused");
+  assert.equal(res.status, 429, "a throwing lock re-read must not turn the refusal into a 503 or a token");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written: the put is after the clear");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives");
 });
 
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {

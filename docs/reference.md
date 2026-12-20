@@ -82,10 +82,10 @@
 | `GET /api/template` | 管理 token | 只读展示 Pages 的 `VLESS_*` 节点配置及风险提示（如 SNI 为 `workers.dev`） |
 | `POST /api/template` | 管理 token | 已停用，返回 410。节点配置请改 Pages 环境变量 |
 | `GET /api/admin-setup` | 公开 | 返回是否需要设置、网页设置是否开启 |
-| `POST /api/admin-setup` | 设置码 | JSON `{ setupCode, token }`；token 12–128 位，KV 只存 SHA-256；已设置或已配 `SUB_TOKEN` 时拒绝；15 分钟窗口内错满 5 次锁定 15 分钟（429，锁至窗口内最早一行时间+15 分钟）、锁满自动过期；计数必须绑 `SPEED_DB`（D1）：`setup_failures` 单语句条件插入原子门控（跨 isolate 硬保证），成功先写 token 再条件清表（清表被拒/出错回滚 token，token 写失败计数不丢可同码重试）；未绑 D1 时回 503 拒绝、不回退 KV 计数，见 cloudflare-setup.md |
+| `POST /api/admin-setup` | 设置码 | JSON `{ setupCode, token }`；token 12–128 位，KV 只存 SHA-256；已设置或已配 `SUB_TOKEN` 时拒绝；15 分钟窗口内错满 5 次锁定 15 分钟（429，锁至窗口内最早一行时间+15 分钟）、锁满自动过期；计数必须绑 `SPEED_DB`（D1）：`setup_failures` 单语句条件插入原子门控（跨 isolate 硬保证），成功顺序是 claim → 快照失败行 → 条件清表 → 写 token（清表为线性化点）：清表被拒回 429、清表或锁回读出错回 503 时 token 尚未落 KV，没有回滚删除路径；token 写失败按快照恢复失败行、计数不丢可同码重试（恢复再失败属双故障，回 503、token 不落库、计数恢复可能不完整）；未绑 D1 时回 503 拒绝、不回退 KV 计数，见 cloudflare-setup.md |
 | `POST /api/ip-feedback` | 管理 token | 回传逐 IP 实测 `{ results: [{ address, port, rtt, colo, region, speed, ok }] }`，单次最多 200 条 |
 | `GET /api/ip-feedback` | 管理 token | 按 IP+端口聚合的评分（key 为 `IP\|port`，无端口的旧记录按裸 IP 兼容），`days` 默认 14、最多 90 |
-| `POST /api/speedtest-feedback` | 公开 / 管理 token | 浏览器测速结果 `{ speedMbps, colo, ipCountry }`。绑定 D1 时公开写入（匿名限流 3 次/分钟，表最多 5000 行，满员时批量删最旧 500 行；90 天清理只在手动 prune 时执行）；未绑定 D1 时只接受管理 token，匿名请求返回 202 且不落库。访客 IP 只存加盐哈希，盐只认部署级环境变量 `IP_HASH_SALT`（未设时用 `SUB_TOKEN`），不读 KV 预置盐、也不自行铸盐；两者都没有时回 503、不落库 |
+| `POST /api/speedtest-feedback` | 公开 / 管理 token | 浏览器测速结果 `{ speedMbps, colo, ipCountry }`。绑定 D1 时公开写入（匿名限流 3 次/分钟，表最多 5000 行，满员时批量删最旧 500 行；90 天清理只在手动 prune 时执行）；未绑定 D1 时只接受管理 token，匿名请求返回 202 且不落库。访客 IP 只存加盐哈希，盐只认部署级环境变量里 trim 后至少 16 位的值（优先 `IP_HASH_SALT`，未设/空白/过短时回退同样至少 16 位的 `SUB_TOKEN`，空白/过短盐不覆盖有效 `SUB_TOKEN`），不读 KV 预置盐、也不自行铸盐；两处都不达标时回 503、不落库 |
 | `GET /api/speedtest-feedback` | 管理 token | 测速汇总与按天趋势，`days` 默认 14、最多 90，`limit` 默认 100、最多 1000 |
 
 `/api/template`、`POST /api/admin-setup`、`POST /api/ip-feedback`、`POST /api/speedtest-feedback` 带基础限流（每 IP 每分钟 10 次，超出封禁 5 分钟），限流计数在单个 isolate 内存里、跨 isolate 不共享。匿名测速回测另有 3 次/分钟严限流；公开模式下匿名 `/sub`、`/best`、`/versions` 读另有 60 次/分钟限流，`/sub` 响应可边缘缓存 600 秒（带 token 时不缓存）。缓存键白名单：`/sub` 含 `n/type/net/mode/colo/rank/isp/ip6/wrap/version` 与模板参数 `uuid/sni/host/path/port/security`（不同模板不共键）；`/best`、`/versions` 不含模板参数（垃圾 `uuid` 不另开键），`/versions` 按解析后的 `n` 值共键（非法/超上限的 `n` 与其默认值同键）；白名单外的参数不进键。

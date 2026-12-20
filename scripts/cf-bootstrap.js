@@ -86,8 +86,8 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   // bootstrap 不再往 KV 写盐——KV 最终一致、没有 CAS，写后回读确认不了各 PoP 读到同一把。
   // 本地能看到的配置来源只有本次 env 与仓库已提交的 wrangler.toml；都没有时明确告警：
   // 反馈接口将回 503，直到在 Pages 环境变量里配好 IP_HASH_SALT 并重新部署。
-  const saltConfigured = Boolean(String(env.IP_HASH_SALT || env.SUB_TOKEN || "").trim())
-    || /IP_HASH_SALT\s*=|SUB_TOKEN\s*=/.test(committed);
+  const saltConfigured = [env.IP_HASH_SALT, env.SUB_TOKEN].some((v) => String(v || "").trim().length >= 16)
+    || [...committed.matchAll(/(?:IP_HASH_SALT|SUB_TOKEN)\s*=\s*"([^"]*)"/g)].some((m) => m[1].trim().length >= 16);
   if (!saltConfigured) {
     console.warn("未检测到 IP_HASH_SALT/SUB_TOKEN 环境盐配置：测速/IP 反馈接口将回 503，请在 Pages 环境变量里配置 IP_HASH_SALT（至少 16 位随机串）后重新部署");
   }

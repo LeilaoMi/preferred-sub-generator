@@ -107,12 +107,14 @@ test("P-12 cue1946: wrong setup codes lock the setup window in D1 (no KV fallbac
   const locked = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(locked.status, 429);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  // 窗口过期后正确设置码可用，并清掉 D1 失败行；KV 里从不写计数状态
+  // 窗口过期后正确设置码可用，并清掉窗口内失败行与占位行（过期行不删、只不再计数，留待 prune）；KV 里从不写计数状态
   for (const row of fake._rows) row.at = Date.now() - 16 * 60 * 1000;
   const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(ok.status, 200);
   assert.match(kv._data.get(KV_ADMIN_TOKEN_KEY), /^[0-9a-f]{64}$/);
-  assert.equal(fake._rows.length, 0, "failure rows cleared on success");
+  const windowStart = Date.now() - 15 * 60 * 1000;
+  assert.equal(fake._rows.filter((r) => r.at > windowStart && r.at > 0).length, 0, "in-window failure rows cleared on success");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "the correct-code placeholder row is cleared too");
   assert.equal(kv._data.has("SETUP_ATTEMPTS"), false, "KV counting state is never written");
 });
 
@@ -166,22 +168,22 @@ test("P-11: anonymous D1 speedtest writes get the strict 3/min limit, admin writ
   assert.equal(env._rows.length, 3);
 
   resetRateLimit();
-  const adminEnv = { ...createFakeD1([]), SUB_TOKEN: "admin-token-123" };
+  const adminEnv = { ...createFakeD1([]), SUB_TOKEN: "admin-token-123456" };
   for (let i = 0; i < 4; i += 1) {
-    assert.equal((await handleSpeedtestFeedbackPost(speedPost("203.0.113.45", "admin-token-123"), adminEnv)).status, 200);
+    assert.equal((await handleSpeedtestFeedbackPost(speedPost("203.0.113.45", "admin-token-123456"), adminEnv)).status, 200);
   }
   assert.equal(adminEnv._rows.length, 4);
 });
 
 test("P-33 cue1946: resolveHashSalt only accepts the deployment env salt; any KV salt is ignored and never minted", async () => {
-  assert.equal(await resolveHashSalt({ IP_HASH_SALT: "configured-salt" }), "configured-salt");
-  assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt" }), "token-salt");
+  assert.equal(await resolveHashSalt({ IP_HASH_SALT: "configured-salt-012345" }), "configured-salt-012345");
+  assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt-0123456789" }), "token-salt-0123456789");
   const kv = createMapKv({ SPEEDTEST_CLIENT_HASH_SALT: "provisioned-salt-0123456789" });
   // KV 里就算预置了可用盐也拒绝：运行时不再读 KV 盐（KV 最终一致证明不了各 PoP 同盐）
   await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
   await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
   assert.equal(kv._data.get("SPEEDTEST_CLIENT_HASH_SALT"), "provisioned-salt-0123456789", "KV salt untouched, runtime never writes a salt");
-  assert.equal(await resolveHashSalt({ SUB_KV: kv, IP_HASH_SALT: "configured-salt" }), "configured-salt", "env salt wins over any KV value");
+  assert.equal(await resolveHashSalt({ SUB_KV: kv, IP_HASH_SALT: "configured-salt-012345" }), "configured-salt-012345", "env salt wins over any KV value");
 });
 
 test("P-18: edge cache key includes n/mode/colo/rank/isp so unlike requests never share a cached body", () => {

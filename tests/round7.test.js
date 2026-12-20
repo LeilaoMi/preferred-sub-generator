@@ -70,6 +70,7 @@ test("transport goes in net=, old type=grpc links still parse", () => {
 
 test("client IP hash is salted", async () => {
   assert.notEqual(await hashClientIp("203.0.113.9", "s1"), await hashClientIp("203.0.113.9", "s2"));
-  assert.equal(hashSalt({ SUB_TOKEN: "t" }), "t");
-  assert.equal(hashSalt({ IP_HASH_SALT: "a", SUB_TOKEN: "t" }), "a");
+  assert.equal(hashSalt({ SUB_TOKEN: "t" }), "", "a sub-16-char token is not a usable salt");
+  assert.equal(hashSalt({ IP_HASH_SALT: "a", SUB_TOKEN: "token-salt-0123456789" }), "token-salt-0123456789", "a short salt never overrides a usable token");
+  assert.equal(hashSalt({ IP_HASH_SALT: "  salt-0123456789ab  " }), "salt-0123456789ab", "the trimmed >=16-char value is the salt");
 });

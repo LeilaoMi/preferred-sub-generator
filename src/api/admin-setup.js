@@ -125,11 +125,13 @@ async function d1ClaimCorrectAttempt(env, now) {
 async function d1ClearSetupAttempts(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   try {
-    // 条件清表：单语句内复查窗口内正失败数，满 5 条（锁已在 claim 与清表之间成立）时删 0 行，
-    // 调用方据 changes===0 回读锁定判定并回 429、回滚已写 token——无条件 DELETE 会吞掉并发落入的第 5 条。
+    // 条件清表（Cue 2008）：token 写在清表之后，清表被拒时 token 根本还没落 KV、无需回滚。
+    // 单语句内复查窗口内正失败数，满 5 条（锁已在 claim 与清表之间成立）时删 0 行；
+    // 成功时删窗口内正失败行 + 本次占位行（at=-now），changes-1 即本次删掉的正失败行数，
+    // 写 token 万一失败调用方据此把计数恢复回去。
     const result = await env.SPEED_DB
-      .prepare("DELETE FROM setup_failures WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?")
-      .bind(now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES)
+      .prepare("DELETE FROM setup_failures WHERE ((at > ? AND at > 0) OR at = ?) AND (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?")
+      .bind(now - SETUP_WINDOW_MS, -now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES)
       .run();
     return result?.meta?.changes ?? 0;
   } catch (error) {
@@ -137,17 +139,30 @@ async function d1ClearSetupAttempts(env, now) {
   }
 }
 
-// token 已写进 KV 但本次设置最终判定失败（清表被拒或清表出错）时，把 token 键删回去，
-// 使本次请求不留下「回了错但 token 已生效」的状态。回滚删除再失败就向上抛 503——
-// 此时 token 键可能仍在，但这次设置不会被报成功，部署者用 GET 看 setupRequired 即可核对。
-async function rollbackAdminToken(env) {
+// 清表前快照窗口内失败行时间戳：token 写失败时按这份快照把失败行恢复回去，计数不丢。
+async function d1ListFailureTimes(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  let rows;
   try {
-    await env.SUB_KV.delete(KV_ADMIN_TOKEN_KEY);
+    rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at > ? AND at > 0 ORDER BY at DESC LIMIT ?")
+      .bind(now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).all();
   } catch (error) {
-    console.warn(`rollback admin token failed: ${error?.message || error}`);
     throw setupAttemptsUnavailable(error);
   }
+  return (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
 }
+
+async function d1RestoreFailureTimes(env, times) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  for (const at of times) {
+    await env.SPEED_DB.prepare("INSERT INTO setup_failures(at) VALUES (?)").bind(at).run();
+  }
+}
+
+// 不再需要 rollbackAdminToken（Cue 2008）：token KV 写是成功路径的最后一步——清表被拒、
+// 清表出错、回读锁定状态失败都发生在写 token 之前，那些路径上 token 根本没落进 KV，
+// 没有「已写 token 要删回去」的状态，也就不存在回滚删除失败时 token 残留的分支。
+// 写 token 本身失败时计数由清表前快照恢复（见 handleAdminSetupPost）。
 
 export async function handleAdminSetupGet(request, env) {
   try {
@@ -226,26 +241,40 @@ export async function handleAdminSetupPost(request, env) {
       const retryAfter = Math.ceil((claim.blockedUntil - now) / 1000);
       return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
     }
-    // 顺序要点（Cue 1946）：先写 token、再条件清表。token 写失败时清表还没跑，失败行与
-    // 本次占位行原样保留、计数不丢，部署者修好 KV 后对同一正确码重试即可恢复（不会被
-    // 「正确码也被误记成新一轮计数」或「计数被清掉重开窗口」任何一种方式坑到）。
-    // 清表被拒（claims 与 token 写之间落入第 5 条错误）或清表出错时回滚删掉刚写的 token，
-    // 本次按未成功处理、失败行不被吞。
-    await env.SUB_KV.put(KV_ADMIN_TOKEN_KEY, await sha256Hex(token));
-    let cleared;
-    try {
-      cleared = await d1ClearSetupAttempts(env, now);
-    } catch (error) {
-      await rollbackAdminToken(env);
-      throw error;
-    }
+    // 顺序要点（Cue 2008）：claim → 快照失败行 → 条件清表 → 写 token。
+    // 清表是线性化点：清表被拒（changes=0，锁在 claim 与清表之间成立）或清表出错时，
+    // token 尚未写入 KV，直接回 429/503，不存在「已写 token 要回滚」的路径——回滚删除
+    // 失败留 token 的分支从结构上消失。锁状态回读只为算重试秒数，回读失败退回最长锁时长，
+    // 不影响拒绝决定。
+    const failureTimes = await d1ListFailureTimes(env, now);
+    const cleared = await d1ClearSetupAttempts(env, now);
     if (cleared === 0) {
-      const blockedNow = await d1SetupBlockedUntil(env, now);
-      if (blockedNow > now) {
-        await rollbackAdminToken(env);
-        const retryAfter = Math.ceil((blockedNow - now) / 1000);
-        return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+      let blockedNow = 0;
+      try {
+        blockedNow = await d1SetupBlockedUntil(env, now);
+      } catch {
+        blockedNow = 0;
       }
+      if (!(blockedNow > now)) blockedNow = now + SETUP_LOCK_MS;
+      const retryAfter = Math.ceil((blockedNow - now) / 1000);
+      return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+    }
+    // 清表成功后写 token。写失败时把失败行按快照恢复（含快照后至清表间并发落入而被删的
+    // 正失败行：以 changes-1 为准补足，时间戳用 now，锁定只会更保守），计数不丢、同码
+    // 可重试；恢复插入再失败属双故障，token 仍不落库、仅计数恢复不完整（残余见自报）。
+    try {
+      await env.SUB_KV.put(KV_ADMIN_TOKEN_KEY, await sha256Hex(token));
+    } catch (error) {
+      const restoreTimes = [...failureTimes];
+      const deletedPositives = Math.max(0, cleared - 1);
+      while (restoreTimes.length < deletedPositives) restoreTimes.push(now);
+      try {
+        await d1RestoreFailureTimes(env, restoreTimes);
+      } catch (restoreError) {
+        console.warn(`setup failure restore failed: ${restoreError?.message || restoreError}`);
+        throw setupAttemptsUnavailable(restoreError);
+      }
+      throw setupAttemptsUnavailable(error);
     }
     return jsonResponse({ ok: true });
   } catch (error) {
