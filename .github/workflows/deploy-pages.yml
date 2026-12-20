@@ -2,8 +2,10 @@ name: Deploy to Cloudflare Pages
 
 # 发布口径（P-31）：push 到 main 触发本工作流，先跑全量测试（test job），
 # 测试通过后 deploy job 才部署。不用 workflow_run 触发（zizmor/Sonar 对该
-# 触发标红）；workflow_dispatch 为人工逃生口，同样先测 main 再部署——
-# 两个 job 都显式 checkout ref: main，分支上手动触发也不会部署分支内容。
+# 触发标红）；workflow_dispatch 为人工逃生口，同样先测再部署。
+# P-31 补单（SHA 竞态）：test job 解析时把被测的 main 提交固定成输出 sha，
+# deploy job 只 checkout 这个 sha——两个 job 不再各自 checkout 可移动的
+# main 引用，测试期间 main 前移也不会让部署发到没测过的提交。
 on:
   push:
     branches: ["main"]
@@ -20,11 +22,15 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.resolve-sha.outputs.sha }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: main
+      - id: resolve-sha
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
@@ -41,8 +47,9 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          # 部署只发 main：workflow_dispatch 从任意分支触发时也不能把该分支内容推到 main 别名
-          ref: main
+          # 只部署 test job 刚测过的那个提交（见文件头 SHA 口径）；workflow_dispatch
+          # 从任意分支触发时 test job 解析的也是 main，同样只发被测提交
+          ref: ${{ needs.test.outputs.sha }}
 
       - name: Set up Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0

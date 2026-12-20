@@ -153,7 +153,7 @@ test("P-08 expired CT list cannot resurrect across publish -> import -> stored s
   assert.equal(snapshotList(direct, "CU", { now: NOW }).length, 1);
 });
 
-test("P-22 landing constrains mode=sample; rank=off remains explicit full-pool exception", async () => {
+test("P-22 landing constrains mode=sample and /sub rank=off; no landing keeps full pool", async () => {
   const entries = [
     ["BEST_IPS", JSON.stringify([{ address: "1.1.1.1", port: 443, colo: "HKG" }, { address: "1.1.1.2", port: 443, colo: "LAX" }])],
     ["IP_FEEDBACK", JSON.stringify([fb("1.1.1.1", "HKG"), fb("1.1.1.2", "LAX")])],
@@ -173,7 +173,13 @@ test("P-22 landing constrains mode=sample; rank=off remains explicit full-pool e
 
   const rankOff = await handleSub(authReq("/sub?type=vless&rank=off"), subEnv(entries, { SUB_LANDING: "US" }));
   assert.equal(rankOff.status, 200);
-  assert.match(await rankOff.text(), /1\.1\.1\.1/);
+  const rankOffText = await rankOff.text();
+  assert.match(rankOffText, /1\.1\.1\.2/);
+  assert.doesNotMatch(rankOffText, /1\.1\.1\.1/);
+
+  const rankOffOpen = await handleSub(authReq("/sub?type=vless&rank=off"), subEnv(entries));
+  assert.equal(rankOffOpen.status, 200);
+  assert.match(await rankOffOpen.text(), /1\.1\.1\.1/);
 });
 
 test("P-22 landing-on sample with no proven node is explicit 503, and ip6 cannot rescue empty or append unproven v6", async () => {

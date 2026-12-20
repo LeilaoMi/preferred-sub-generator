@@ -110,6 +110,21 @@ function ipv6ToBigInt(value) {
   return groupsToBigInt(normalized.split(":"));
 }
 
+// 带点号尾部的 IPv6 文本形式（::ffff:1.2.3.4、64:ff9b::1.2.3.4 等）：isIPv6 严格校验会拒收这类写法，
+// 解析阶段先把尾部 IPv4 换算成两组十六进制，用同一套 ipv6ToBigInt 算数值，后续按普通 IPv6 走过滤/规范化。
+function dottedIpv6ToBigInt(value) {
+  const match = String(value || "").match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (!match || !isIPv4(match[2])) return null;
+  const num = ipv4ToNumber(match[2]);
+  return ipv6ToBigInt(`${match[1]}${(num >>> 16).toString(16)}:${(num & 0xffff).toString(16)}`);
+}
+
+// IPv4-mapped 的压缩写法 ::ffff:<ipv4>：规范化为内嵌 IPv4 地址本身（私网内嵌段进过滤计数、公网按 IPv4 探测）
+function ipv4MappedEmbedded(value) {
+  const match = String(value || "").match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+  return match && isIPv4(match[1]) ? match[1] : null;
+}
+
 function compressIpv6(groups) {
   let bestStart = -1;
   let bestLen = 0;
@@ -177,8 +192,16 @@ export function parseCandidate(value) {
   const bracketHostPort = line.match(/^\[([^\]]+)\]:(\d{1,5})$/);
   if (bracketHostPort) {
     const port = Number(bracketHostPort[2]);
-    if (port < 1 || port > 65535 || !isIPv6(bracketHostPort[1])) return null;
-    return { address: bracketHostPort[1], port };
+    if (port < 1 || port > 65535) return null;
+    const inner = bracketHostPort[1];
+    const mapped = ipv4MappedEmbedded(inner);
+    if (mapped) return { address: mapped, port };
+    if (inner.includes(".")) {
+      const dottedNum = dottedIpv6ToBigInt(inner);
+      return dottedNum === null ? null : { address: bigIntToIpv6(dottedNum), port };
+    }
+    if (!isIPv6(inner)) return null;
+    return { address: inner, port };
   }
 
   const hostPort = line.match(/^([^\s:/]+):(\d{1,5})$/);
@@ -186,6 +209,15 @@ export function parseCandidate(value) {
     const port = Number(hostPort[2]);
     if (port < 1 || port > 65535) return null;
     return { address: hostPort[1], port };
+  }
+
+  // P-17 补单：文本形式 mapped 地址（::ffff:1.2.3.4）以前在解析阶段被静默丢弃、不进 dropped 计数；
+  // 现在规范化后走正常过滤——私网内嵌段计入 dropped.nonPublic，公网的按内嵌 IPv4 进池。
+  const mappedBare = ipv4MappedEmbedded(line);
+  if (mappedBare) return { address: mappedBare, port: null };
+  if (line.includes(".")) {
+    const dottedNum = dottedIpv6ToBigInt(line);
+    if (dottedNum !== null) return { address: bigIntToIpv6(dottedNum), port: null };
   }
 
   if (/^[a-zA-Z0-9.-]+$/.test(line) || isIPv4(line) || isIPv6(line)) {
@@ -648,14 +680,19 @@ export function isNonPublicAddress(address) {
   // IPv4 写法的 v4-mapped（::ffff:1.2.3.4）：内嵌地址非公网同样拦（注意要在 isIPv6 前判，它带点号）
   const mapped = value.match(/::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
   if (mapped && isIPv4(mapped[1])) return ipv4InRanges(mapped[1], NON_PUBLIC_IPV4_RANGES);
-  if (!isIPv6(value)) return false;
-  const num = ipv6ToBigInt(value);
+  let num = null;
+  if (isIPv6(value)) num = ipv6ToBigInt(value);
+  else if (value.includes(":")) num = dottedIpv6ToBigInt(value);
   if (num === null) return false;
   const GLOBAL_UNICAST = 0x2000n << 112n; // 2000::/3 之外（ULA/链路本地/多播/保留）一律不算公网单播
   if (!ipv6InPrefix(num, 3, GLOBAL_UNICAST)) return true;
-  // 文档段 2001:db8::/32 与基准测试段 2001:2::/48 在全局单播内，单独拦
+  // P-17 补单：2001::/23 是 IETF 协议分配特殊段，内含 Teredo（2001::/32）、ORCHID（2001:10::/28）、
+  // ORCHIDv2（2001:20::/28）、基准测试（2001:2::/48）等子分配，都不是普通公网单播入口，整段拦
+  if (ipv6InPrefix(num, 23, 0x2001n << 112n)) return true;
+  // 文档段 2001:db8::/32、6to4 2002::/16、后文档段 3fff::/20 在全局单播内，单独拦
   if (ipv6InPrefix(num, 32, 0x20010db8n << 96n)) return true;
-  if (ipv6InPrefix(num, 48, (0x2001n << 112n) | (2n << 96n))) return true;
+  if (ipv6InPrefix(num, 16, 0x2002n << 112n)) return true;
+  if (ipv6InPrefix(num, 20, 0x3fffn << 112n)) return true;
   return false;
 }
 

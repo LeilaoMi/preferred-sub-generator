@@ -323,9 +323,10 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
   // edgetunnel 的 sub:// 只取域名（url.origin），带不了 ?isp=，所以默认运营商也可用 GitHub 变量 SUB_DEFAULT_ISP 设置
   // （china-probe 写进 CN_PROBE_STATE.defaultIsp），或 Pages 环境变量同名。
   const ispParam = String(url.searchParams.get("isp") || "").toLowerCase();
-  const probeState = rankOff ? {} : await readProbeState(env.SUB_KV);
-  // 落地白名单（SUB_LANDING）：落在白名单外的判死，没机房信息的不算实测 ok，也不拿未实测节点补位
-  const landing = rankOff ? null : workerLanding(env, probeState);
+  const probeState = await readProbeState(env.SUB_KV);
+  // 落地白名单（SUB_LANDING）：落在白名单外的判死，没机房信息的不算实测 ok，也不拿未实测节点补位。
+  // P-22 补单：rank=off 只关排序、不豁免白名单（/sub 是订阅输出面；/best?rank=off 拉全池供本机实测，不走这里）
+  const landing = workerLanding(env, probeState);
   const isp = ispParam === "all" ? null : normalizeIsp(ispParam) || ispFromHost(url.hostname) || normalizeIsp(env.SUB_DEFAULT_ISP) || (rankOff ? null : normalizeIsp(probeState.defaultIsp));
   if (!rankOff) {
     // 选节点只认最近 SUB_VERIFIED_DAYS 天（默认 3）的国内实测，太旧的实测不代表现在的线路
@@ -363,6 +364,16 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       }
     }
   }
+  if (rankOff && landing && !scores) {
+    // P-22 补单：/sub?rank=off 在白名单开启时需要成绩来证明落地，只加载成绩、不并待验证池/快照兜底
+    try {
+      ({ scores } = await loadIpScores(env, { days: env.SUB_VERIFIED_DAYS || 3, isp }));
+      scores = applyLandingToScores(scores, landing);
+    } catch (error) {
+      console.log(`loadIpScores failed: ${error?.message || error}`);
+      scores = null;
+    }
+  }
   // P1-3: SUB_PREFERRED_PORTS 可覆盖端口顺序
   const portOrder = getPreferredPortOrder(env);
   // 先过滤（TLS 端口不匹配）再截断，避免坏节点占满名额后返回空
@@ -388,7 +399,13 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       nodes = sampleNodes(colosFiltered, { limit, scores, env });
     }
   } else if (rankOff) {
-    nodes = colosFiltered.slice(0, limit);
+    // P-22 补单：白名单开启时 rank=off 同样只输出能证明落地的实测 ok 节点（无证明走下面显式 503）
+    if (landing) {
+      const dropMs = readRttDropMs(env);
+      nodes = colosFiltered.filter((node) => isMeasuredOk(scoreForNode(scores, node), dropMs)).slice(0, limit);
+    } else {
+      nodes = colosFiltered.slice(0, limit);
+    }
   } else {
     // 默认（含 edgetunnel 探测）：固定输出 国内实测 ok > 手动置顶 > 过审池补齐，每次结果一致
     // P-22: 开了落地白名单时不允许“全部判死退回原列表”的静默回退，空结果由下面显式 503
