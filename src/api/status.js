@@ -93,7 +93,8 @@ export async function handleStatus(request, env) {
   const unhealthy = age !== null && age > UNHEALTHY_MS;
   // STATUS 缺失/不可解析时不得报 ok（P-37）：age 为 null 即按 missing 处理
   const statusMissing = age === null;
-  const semanticStatus = statusMissing ? "missing" : lastError ? (fallbackActive ? "fallback" : "error") : unhealthy ? "unhealthy" : stale ? "stale" : "ok";
+  // 空池（available=0）不论时间戳多新鲜都不是健康态（Instinct 终审）：与 update-kv 空产物不刷时间戳互为防线
+  const semanticStatus = statusMissing ? "missing" : lastError ? (fallbackActive ? "fallback" : "error") : !Number(status.available || 0) ? "error" : unhealthy ? "unhealthy" : stale ? "stale" : "ok";
 
   return jsonResponse({
     updatedAt: status.updatedAt || null,

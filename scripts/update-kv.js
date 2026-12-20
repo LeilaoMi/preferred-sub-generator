@@ -389,26 +389,29 @@ export async function buildUpdatePayload({
   // 覆盖阈值只数过审条目：未过审手动条目（edgeVerified=false）凑数不得顶替旧池（P-07）
   const verifiedAvailable = aggregated.filter((item) => item.edgeVerified).length;
   const protectedByPrevious = verifiedAvailable < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
+  // 冷启动空产物（无旧池可保护、本轮过审与未过审全为空）也不能当成功刷新：不建新版本、不刷时间戳、不追加趋势（Instinct 终审）
+  const emptyProduct = nextBestIps.length === 0;
+  const keepPreviousMeta = protectedByPrevious || emptyProduct;
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
   // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键，
   // 没有有效旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
   const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter(isValidVersionKey) : [];
-  const versionKey = protectedByPrevious
+  const versionKey = keepPreviousMeta
     ? (previousVersions[0] || null)
     : buildVersionKey(now);
-  const versionIndex = protectedByPrevious
+  const versionIndex = keepPreviousMeta
     ? { versions: [...previousVersions], expired: [] }
     : buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
   const previousSuccessAt = previousSuccessTimestamp(previousStatus);
   const currentStatus = {
     // 回退时 updatedAt 停在上次成功刷新时间（无可解析的旧时间戳时留 null），/status 新旧判定才能看出降级时长（P-01）
-    updatedAt: protectedByPrevious ? previousSuccessAt : now.toISOString(),
+    updatedAt: keepPreviousMeta ? previousSuccessAt : now.toISOString(),
     available: bestIps.length,
     newAvailable: nextBestIps.length,
     verifiedAvailable,
     lastRawAvailable: nextBestIps.length,
-    lastSuccessfulRefreshAt: protectedByPrevious ? previousSuccessAt : now.toISOString(),
-    consecutiveFallbacks: protectedByPrevious ? previousFallbackCount(previousStatus) + 1 : 0,
+    lastSuccessfulRefreshAt: keepPreviousMeta ? previousSuccessAt : now.toISOString(),
+    consecutiveFallbacks: keepPreviousMeta ? previousFallbackCount(previousStatus) + 1 : 0,
     sourceCount: remoteSources.length + 1,
     sourceMode: "cloudflare-edge",
     sourceHealth,
@@ -424,7 +427,7 @@ export async function buildUpdatePayload({
     averageSpeedNewScan: averageSpeed(nextBestIps),
     minAvailableToOverwrite: MIN_AVAILABLE_TO_OVERWRITE,
     protectedByPrevious,
-    lastError: protectedByPrevious ? `本次可用节点少于 ${MIN_AVAILABLE_TO_OVERWRITE}，已保留上次可用结果` : null,
+    lastError: protectedByPrevious ? `本次可用节点少于 ${MIN_AVAILABLE_TO_OVERWRITE}，已保留上次可用结果` : emptyProduct ? "本次可用节点为 0，未生成新版本" : null,
   };
 
   return {
@@ -437,7 +440,7 @@ export async function buildUpdatePayload({
     BEST_IPS_VERSION_INDEX: JSON.stringify(versionIndex.versions, null, 2),
     BEST_IPS_EXPIRED_VERSIONS: JSON.stringify(versionIndex.expired, null, 2),
     // 回退轮不追加趋势：趋势只记真实刷新，降级副本不冲刷历史（P-01）
-    BEST_IPS_TREND: JSON.stringify(protectedByPrevious ? (Array.isArray(previousTrend) ? previousTrend : []) : buildTrendHistory(previousTrend, currentStatus, now), null, 2),
+    BEST_IPS_TREND: JSON.stringify(keepPreviousMeta ? (Array.isArray(previousTrend) ? previousTrend : []) : buildTrendHistory(previousTrend, currentStatus, now), null, 2),
     LAST_RUN_AT: now.toISOString(),
     // 回退保留旧池不算本轮成功（P-01）
     LAST_RUN_OK: String(!protectedByPrevious && nextBestIps.length > 0),

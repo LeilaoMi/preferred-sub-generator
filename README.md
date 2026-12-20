@@ -301,7 +301,7 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 打开 `https://你的部署域名/status`：
 
 - `status`：`STATUS` 缺失或损坏时为 `missing`（同时有 `missing: true`），不会报 `ok`；缺失按班次漏跑处理，用带外监控盯 `/health` 即可发现。
-- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点；`ageSeconds` / `stale` / `unhealthy` 按 12 / 24 小时判新旧，`failed` / `failureReason` 标明整轮限流、全创建失败或零结果（Globalping 零有效结果即判失败，哪怕手机端有新记录也一样，手机记录仍照常合并写入反馈；这类轮次不推进游标、不刷 `lastRunAt`）。
+- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点；`ageSeconds` / `stale` / `unhealthy` 按 12 / 24 小时判新旧，`failed` / `failureReason` 标明整轮限流、全创建失败、零结果或无可测目标（空池没目标可测也判失败；Globalping 零有效结果即判失败，哪怕手机端有新记录也一样，手机记录仍照常合并写入反馈；这类轮次不推进游标、不刷 `lastRunAt`）。
 - `cnHosts`：每个域名在电信、联通、移动下的状态：`ok`、`unstable`、`blocked` 或 `unknown`。匿名访问时域名打码，带只读 token 才显示全名；`expired` / `dataStale` / `lastError` 表示只有旧健康数据（全失败轮只标过期，不刷新 `checkedAt`）。
 - `sources`：各数据源健康计数（总数 / 健康 / 失败）。源返回 200 但解析出 0 个可用候选也算失败；只给计数，不回显源名或地址。
 

@@ -441,3 +441,75 @@ test("P-04/P-37: /health 要求 STATUS 新鲜，缺失/13 小时前返回 503，
   assert.equal(fullBody.statusStale, true);
   assert.ok(typeof fullBody.statusAgeSeconds === "number" && fullBody.statusAgeSeconds > 12 * 3600);
 });
+
+test("Instinct终审 P-02: 空池无可测目标（tested=0）判 failed=no-targets，不刷 lastRunAt/游标", async () => {
+  const oldLastRunAt = "2026-12-07T10:00:00.000Z";
+  const kvData = new Map([
+    ["BEST_IPS", JSON.stringify([])],
+    ["CN_PENDING_IPS", JSON.stringify([])],
+    ["CN_PROBE_STATE", JSON.stringify({ cursor: 3, lastRunAt: oldLastRunAt })],
+  ]);
+  let measurementPosts = 0;
+  const fetchImpl = makeScriptKvFetch(kvData, async (url, init = {}) => {
+    if (init.method === "POST") measurementPosts += 1;
+    return new Response(JSON.stringify({ error: { message: "should not be called" } }), { status: 403 });
+  });
+  const result = await runChinaProbe({
+    kv: KV,
+    fetchImpl,
+    now: new Date("2026-12-07T12:00:00.000Z"),
+    budget: 60,
+    minGapMs: 0,
+  });
+  assert.equal(result.tested, 0, "空池没有可测目标");
+  assert.equal(result.results, 0);
+  assert.equal(result.failed, true, "没有可测目标不得记为成功班次（漏跑不得变新鲜记录）");
+  assert.equal(result.failureReason, "no-targets");
+  assert.equal(measurementPosts, 0, "无目标时不应发起测量创建");
+  const state = JSON.parse(kvData.get("CN_PROBE_STATE"));
+  assert.equal(state.cursor, 3, "空目标轮游标不推进");
+  assert.equal(state.lastRunAt, oldLastRunAt, "空目标轮不刷 lastRunAt");
+  assert.equal(state.failed, true);
+  assert.equal(state.failureReason, "no-targets");
+  assert.equal(state.tested, 0);
+});
+
+test("Instinct终审 冷启动空产物: 无旧池且过审 0 时不生成新版本、不刷 updatedAt，/status 不报 ok", async () => {
+  for (const previousBestIps of [[], null]) {
+    const payload = await buildUpdatePayload({
+      nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
+      manualText: "",
+      remoteSources: [],
+      previousBestIps,
+      previousStatus: {},
+      previousVersionIndex: [],
+      previousTrend: [],
+      checkOne: async () => null,
+      downloadSpeedImpl: async () => null,
+      now: new Date("2026-06-03T00:00:00.000Z"),
+    });
+    const status = JSON.parse(payload.STATUS);
+    assert.equal(status.available, 0, "冷启动空池");
+    assert.equal(status.verifiedAvailable, 0);
+    assert.equal(payload.LAST_RUN_OK, "false", "空产物不是成功班次");
+    assert.equal(status.updatedAt, null, "无旧池成功时间时 updatedAt 不得刷成 now");
+    assert.equal(status.lastSuccessfulRefreshAt, null);
+    assert.match(String(status.lastError || ""), /可用节点为 0/, "空产物须给出错误口径");
+    assert.equal(payload.BEST_IPS_LATEST_VERSION, "", "空产物不得生成新版本键");
+    assert.equal(payload.BEST_IPS_20260603T000000Z, undefined, "空产物不得写今日版本快照");
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_VERSION_INDEX), []);
+    assert.deepEqual(JSON.parse(payload.BEST_IPS_TREND), [], "空产物不追加趋势");
+    const res = await handleStatus(new Request("https://example.com/status"), statusEnv({ STATUS: payload.STATUS }));
+    const body = await res.json();
+    assert.notEqual(body.status, "ok", "LAST_RUN_OK=false + available=0 不得经 /status 报 ok");
+  }
+});
+
+test("Instinct终审 /status: STATUS 新鲜但 available=0（无 lastError）也不报 ok", async () => {
+  const res = await handleStatus(new Request("https://example.com/status"), statusEnv({
+    STATUS: JSON.stringify({ updatedAt: "2026-12-20T11:00:00.000Z", available: 0, newAvailable: 0, sourceCount: 3, checked: 10 }),
+  }));
+  const body = await res.json();
+  assert.equal(body.available, 0);
+  assert.equal(body.status, "error", "空池不是健康态，status.js 层不得放行 ok");
+});
