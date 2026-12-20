@@ -51,7 +51,7 @@
 自动路径不会删已发行标记：标记行不随年龄失效，单次 KV miss（stale miss）也不能证明 token 未落字。若某次设置中断或回 503 后页面提示已发行，按下面步骤由部署者显式处理：
 
 1. 先在 Pages 绑定的 KV 命名空间里查管理 token 的键 `ADMIN_TOKEN_SHA256` 是否有值。有值说明已经落字，不要删标记重发——当时提交的明文就是管理 token；明文丢失改走 `SUB_TOKEN` 环境变量重置。
-2. 确认没有值、且要放弃那次发行后，在 D1 控制台执行 `SELECT at FROM setup_failures WHERE at < -4000000000000` 定位已发行标记行（正常至多一行）。编码为 `at = claimAtMs - 4000000000000`，解码 `claimAtMs = -at - 4000000000000` 即那次 attempt 的 epoch 毫秒。注意区分其他行：claim 行的 at 在 `(-4000000000000, 0)`，失败尝试行为正数，不要误删。
+2. 确认没有值、且要放弃那次发行后，在 D1 控制台执行 `SELECT at FROM setup_failures WHERE at < -4000000000000` 定位已发行标记行（正常至多一行）。编码为 `at = -(4000000000000 + claimAtMs)`，解码 `claimAtMs = -at - 4000000000000` 即那次 attempt 的 epoch 毫秒。注意区分其他行：claim 行的 at 在 `(-4000000000000, 0)`，失败尝试行为正数，不要误删。
 3. 按精确值删这一行：`DELETE FROM setup_failures WHERE at = <该行 at 值>`（不要无条件批量删该值域）。
 4. 重新打开 `/setup.html` 用 `SETUP_CODE` 设置新的管理 token，或改配 `SUB_TOKEN` 环境变量后重新部署。
 
