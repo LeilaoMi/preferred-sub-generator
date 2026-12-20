@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { handleAdminSetupGet, handleAdminSetupPost } from "../src/api/admin-setup.js";
 import { KV_ADMIN_TOKEN_KEY, requireAuthAsync, sha256Hex } from "../src/security/auth.js";
+import { listFakeKv } from "./helpers/fakes.js";
 
 let ipCounter = 0;
 function uniqueIp() {
@@ -16,13 +17,7 @@ function createEnv(extra = {}) {
       async get(key) { return data.has(key) ? data.get(key) : null; },
       async put(key, value) { data.set(key, value); },
       async delete(key) { data.delete(key); },
-      async list({ prefix = "", limit = 1000, cursor } = {}) {
-        const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
-        const start = cursor ? Number(cursor) : 0;
-        const slice = names.slice(start, start + limit);
-        const next = start + slice.length;
-        return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
-      },
+      async list(options) { return listFakeKv(data, options); },
     },
     _data: data,
     SETUP_CODE: "setup-code-123",

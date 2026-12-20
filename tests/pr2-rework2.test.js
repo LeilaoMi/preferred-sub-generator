@@ -6,6 +6,7 @@ import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
 import { insertFeedback, resetHashSaltCache, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
+import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 function createMapKv(seed = {}) {
   const data = new Map(Object.entries(seed));
@@ -14,13 +15,7 @@ function createMapKv(seed = {}) {
     async get(key) { return data.has(key) ? data.get(key) : null; },
     async put(key, value) { data.set(key, value); },
     async delete(key) { data.delete(key); },
-    async list({ prefix = "", limit = 1000, cursor } = {}) {
-      const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
-      const start = cursor ? Number(cursor) : 0;
-      const slice = names.slice(start, start + limit);
-      const next = start + slice.length;
-      return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
-    },
+    async list(options) { return listFakeKv(data, options); },
   };
 }
 
@@ -180,27 +175,6 @@ test("P-09 rework2: cache key preserves duplicate-parameter order but normalizes
   assert.equal(key("https://example.com/sub?a=1&b=2"), key("https://example.com/sub?b=2&a=1"), "distinct names still normalize");
   assert.equal(key("https://example.com/sub?n=1&n=2&t=aaa"), key("https://example.com/sub?n=1&n=2&token=bbb"), "credentials still stripped");
 });
-
-function installFakeCaches() {
-  const store = new Map();
-  const original = globalThis.caches;
-  globalThis.caches = {
-    default: {
-      async match(key) {
-        const hit = store.get(key.url);
-        return hit ? hit.clone() : null;
-      },
-      async put(key, response) { store.set(key.url, response.clone()); },
-    },
-  };
-  return {
-    store,
-    restore() {
-      if (original === undefined) delete globalThis.caches;
-      else globalThis.caches = original;
-    },
-  };
-}
 
 test("P-09 rework2: /sub?n=1&n=2 and ?n=2&n=1 get different bodies, never a shared cached body", async () => {
   resetRateLimit();

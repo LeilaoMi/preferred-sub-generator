@@ -15,6 +15,7 @@ import {
 import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
 import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
+import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -34,13 +35,7 @@ function createMapKv(seed = {}, hooks = {}) {
       data.set(key, value);
     },
     async delete(key) { data.delete(key); },
-    async list({ prefix = "", limit = 1000, cursor } = {}) {
-      const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
-      const start = cursor ? Number(cursor) : 0;
-      const slice = names.slice(start, start + limit);
-      const next = start + slice.length;
-      return { keys: slice.map((name) => ({ name })), list_complete: next >= names.length, cursor: String(next) };
-    },
+    async list(options) { return listFakeKv(data, options); },
   };
 }
 
@@ -157,27 +152,6 @@ test("P-09 rework: public cache key strips credentials, normalizes order, and se
   assert.notEqual(a, c);
   assert.doesNotMatch(a, /secret/);
 });
-
-function installFakeCaches() {
-  const store = new Map();
-  const original = globalThis.caches;
-  globalThis.caches = {
-    default: {
-      async match(key) {
-        const hit = store.get(key.url);
-        return hit ? hit.clone() : null;
-      },
-      async put(key, response) { store.set(key.url, response.clone()); },
-    },
-  };
-  return {
-    store,
-    restore() {
-      if (original === undefined) delete globalThis.caches;
-      else globalThis.caches = original;
-    },
-  };
-}
 
 test("P-09 rework: anonymous /sub is served via Cache API with Vary and per-format keys", async () => {
   resetRateLimit();

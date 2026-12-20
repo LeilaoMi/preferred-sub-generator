@@ -107,9 +107,17 @@ function effectiveSetupBlockedUntil(state, logTimes, now) {
   return blockedUntil;
 }
 
+function attemptLogSuffix() {
+  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
+  if (typeof crypto?.getRandomValues === "function") {
+    return Array.from(crypto.getRandomValues(new Uint8Array(8)), (b) => b.toString(16).padStart(2, "0")).join("");
+  }
+  return "x";
+}
+
 async function recordSetupAttemptLog(env, now) {
   if (typeof env?.SUB_KV?.put !== "function") throw setupAttemptsUnavailable();
-  const suffix = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `${now}-${Math.random()}`;
+  const suffix = attemptLogSuffix();
   try {
     await env.SUB_KV.put(`${SETUP_ATTEMPT_LOG_PREFIX}${now}-${suffix}`, JSON.stringify({ at: now }), {
       expirationTtl: Math.ceil((SETUP_WINDOW_MS + SETUP_LOCK_MS) / 1000) + 120,
