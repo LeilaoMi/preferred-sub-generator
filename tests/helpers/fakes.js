@@ -182,3 +182,111 @@ export function createSetupD1({ throwOnRead = false } = {}) {
   };
   return { SPEED_DB: db, _rows: rows };
 }
+
+// Cue 2054 故障注入包装（供 pr2-all 多条回归共用，避免每条复制 prepare/KV 包装）：
+// 每项返回恢复函数或计数状态；与原测试内联包装逐字等价。
+export function breakMarkerInserts(fake, { failAttempts = Infinity, applyFirst = false } = {}) {
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  let attempts = 0;
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = orig(sql);
+    if (!sql.includes("SELECT 0 WHERE")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            attempts += 1;
+            if (attempts > failAttempts) return bound.run();
+            if (applyFirst) await bound.run();
+            throw new Error(applyFirst ? "marker insert applied then threw" : "marker insert boom");
+          },
+          all: bound.all,
+        };
+      },
+      all: stmt.all,
+    };
+  };
+  return () => { fake.SPEED_DB.prepare = orig; };
+}
+
+export function breakClaimStateReads(fake) {
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = orig(sql);
+    if (!sql.includes("at <= 0")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return { run: bound.run, all: async () => { throw new Error("d1 reread boom"); } };
+      },
+      all: async () => { throw new Error("d1 reread boom"); },
+    };
+  };
+  return () => { fake.SPEED_DB.prepare = orig; };
+}
+
+export function breakConditionalClear(fake) {
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = orig(sql);
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE ((")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return { run: async () => { throw new Error("d1 clear boom"); }, all: bound.all };
+      },
+    };
+  };
+  return () => { fake.SPEED_DB.prepare = orig; };
+}
+
+export function breakValuesInserts(fake) {
+  const state = { attempts: 0 };
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = orig(sql);
+    if (!sql.includes("VALUES (?)")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => { state.attempts += 1; throw new Error("restore insert boom"); },
+          all: bound.all,
+        };
+      },
+      all: stmt.all,
+    };
+  };
+  state.restore = () => { fake.SPEED_DB.prepare = orig; };
+  return state;
+}
+
+export function breakKvDelete(kv) {
+  const state = { attempts: 0 };
+  kv.delete = async () => { state.attempts += 1; throw new Error("kv delete boom"); };
+  return state;
+}
+
+export function breakKvPut(kv, key) {
+  const origPut = kv.put.bind(kv);
+  kv.put = async (k, value) => {
+    if (k === key) throw new Error("kv put boom");
+    return origPut(k, value);
+  };
+  return () => { kv.put = origPut; };
+}
+
+export function countKvPuts(kv, key) {
+  const state = { attempts: 0 };
+  const origPut = kv.put.bind(kv);
+  kv.put = async (k, value) => {
+    if (k === key) state.attempts += 1;
+    return origPut(k, value);
+  };
+  return state;
+}
