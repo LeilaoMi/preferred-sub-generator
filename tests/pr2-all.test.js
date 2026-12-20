@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { resetRateLimit } from "../src/security/rate-limit.js";
-import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
+import { KV_ADMIN_TOKEN_KEY, sha256Hex } from "../src/security/auth.js";
 import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
 import { handleIpFeedbackPost } from "../src/api/ip-feedback.js";
 import { handleAdminSetupPost } from "../src/api/admin-setup.js";
@@ -91,7 +91,9 @@ test("P-12 all: D1 success path writes the token, then clears failure rows", asy
   const ok = await iso.handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(ok.status, 200);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
-  assert.equal(fake._rows.length, 0, "failure rows cleared on success");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "failure rows cleared on success");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim row converted, not left in flight");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "one permanent issued marker remains (Cue 2030)");
 });
 
 test("M40-05: speedtest handler returns 503 when the D1 INSERT throws after salt resolution (no fake d1 success)", async () => {
@@ -477,7 +479,8 @@ test("P-12 cue2008: token KV put failure restores failure rows from the pre-clea
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
-  assert.equal(fake._rows.length, 0, "successful retry clears the rows");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful retry clears the failure rows");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "successful retry leaves the issued marker");
   assert.equal(deleteAttempts, 0, "the success path never deletes the token either");
 });
 
@@ -585,6 +588,56 @@ test("P-12 cue2008: refused clear stays 429 with no token even when the lock re-
   assert.equal(res.status, 429, "a throwing lock re-read must not turn the refusal into a 503 or a token");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written: the put is after the clear");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives");
+});
+
+test("P-12 cue2030: two concurrent correct-code requests issue at most one token (claim linearization, Cue repro)", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-two-correct-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-two-correct-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const tokenA = "first-correct-token-2030";
+  const tokenB = "second-correct-token-2030";
+  const postToken = (token) => new Request("https://example.com/api/admin-setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": uniqueIp() },
+    body: JSON.stringify({ token, setupCode: CODE }),
+  });
+  // Cue 复现条件：第一个正确请求清表完成、卡在 SUB_KV.put 时，第二个正确请求进来。
+  const origPut = kv.put.bind(kv);
+  let releasePut;
+  let putHeld = false;
+  let consumed = false;
+  const hold = new Promise((resolve) => { releasePut = resolve; });
+  kv.put = async (key, value) => {
+    if (key === KV_ADMIN_TOKEN_KEY && !consumed) {
+      consumed = true;
+      putHeld = true;
+      await hold;
+    }
+    return origPut(key, value);
+  };
+  const firstPromise = isoA.handleAdminSetupPost(postToken(tokenA), env);
+  for (let i = 0; i < 200 && !putHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
+  try {
+    assert.ok(putHeld, "the first correct request should be holding at the KV put");
+    const second = await isoB.handleAdminSetupPost(postToken(tokenB), env);
+    assert.equal(second.status, 409, "the second correct request must lose at the claim gate while the first is in flight");
+    assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the winner token is not written yet");
+  } finally {
+    releasePut();
+  }
+  const first = await firstPromise;
+  assert.equal(first.status, 200, "exactly one correct request succeeds");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex(tokenA), "the stored token is the winner's and was never overwritten");
+  // 已发行标记的硬保证：模拟败者 PoP 读不到新 KV token（手动删掉也等价），再发正确请求仍被挡。
+  kv._data.delete(KV_ADMIN_TOKEN_KEY);
+  const third = await isoB.handleAdminSetupPost(postToken(tokenB), env);
+  assert.equal(third.status, 403, "the permanent issued marker blocks re-issuance even when KV reads stale");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 0);
 });
 
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {

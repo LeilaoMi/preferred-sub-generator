@@ -132,7 +132,8 @@ test("P-12 cue1946: KV attempt-log keys neither lock nor grow — failures live 
   const ok = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
   assert.equal(ok.status, 200, "five recent KV log keys cannot lock D1-gated setup");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
-  assert.equal(fake._rows.length, 0, "successful setup clears the D1 rows");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful setup clears the failure rows");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "successful setup leaves the issued marker (Cue 2030)");
 });
 
 test("P-09 rework2: cache key preserves duplicate-parameter order but normalizes distinct names", () => {

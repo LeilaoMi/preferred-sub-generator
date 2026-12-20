@@ -72,21 +72,35 @@ export function createSetupD1({ throwOnRead = false } = {}) {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO setup_failures")) {
-              if (sql.includes("SELECT ? WHERE")) {
+              if (sql.includes("NOT EXISTS")) {
+                // Cue 2030 claim：args=[claimAt, windowStart, maxFailures, claimCeiling]；
+                // 失败超限、已有 at=0 已发行标记、或已有未过期在途 claim（at<0 且 at<claimCeiling）都拒。
+                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
+                const blocked = failures >= args[2] || rows.some((r) => r.at === 0 || (r.at < 0 && r.at < args[3]));
+                if (blocked) return { success: true, meta: { changes: 0 } };
+              } else if (sql.includes("SELECT ? WHERE")) {
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
                 if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
               }
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
             }
+            if (sql.startsWith("UPDATE setup_failures")) {
+              let changes = 0;
+              for (const row of rows) {
+                if (row.at === args[0]) { row.at = 0; changes += 1; }
+              }
+              return { success: true, meta: { changes } };
+            }
             if (sql.startsWith("DELETE FROM setup_failures WHERE") && sql.includes("(SELECT COUNT(*)")) {
-              // 新口径：args=[windowStart, placeholderAt, windowStart, max]，只删窗口内正行 + 本次占位行。
-              const [windowStart, placeholderAt, , maxFailures] = args;
+              // Cue 2030 口径：args=[windowStart, windowStart, max]，只删窗口内正失败行，
+              // claim 负行保留到写 token 之后（成功转 at=0，失败/被拒释放）。
+              const [windowStart, , maxFailures] = args;
               const inWindow = rows.filter((r) => r.at > windowStart && r.at > 0).length;
               if (inWindow >= maxFailures) return { success: true, meta: { changes: 0 } };
               let deleted = 0;
               for (let i = rows.length - 1; i >= 0; i -= 1) {
-                if ((rows[i].at > windowStart && rows[i].at > 0) || rows[i].at === placeholderAt) {
+                if (rows[i].at > windowStart && rows[i].at > 0) {
                   rows.splice(i, 1);
                   deleted += 1;
                 }
@@ -94,6 +108,13 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               return { success: true, meta: { changes: deleted } };
             }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
+              if (sql.includes("WHERE at = ?")) {
+                let deleted = 0;
+                for (let i = rows.length - 1; i >= 0; i -= 1) {
+                  if (rows[i].at === args[0]) { rows.splice(i, 1); deleted += 1; }
+                }
+                return { success: true, meta: { changes: deleted } };
+              }
               const twoSided = sql.includes("(at > 0 AND at < ?)");
               for (let i = rows.length - 1; i >= 0; i -= 1) {
                 const hit = twoSided
@@ -106,6 +127,14 @@ export function createSetupD1({ throwOnRead = false } = {}) {
             throw new Error(`Unexpected bound run: ${sql}`);
           },
           async all() {
+            if (sql.includes("at <= 0")) {
+              if (throwOnRead) throw new Error("d1 read boom");
+              const results = rows
+                .filter((r) => r.at <= 0)
+                .sort((a, b) => b.at - a.at)
+                .map((r) => ({ at: r.at }));
+              return { results };
+            }
             if (sql.startsWith("SELECT at FROM setup_failures")) {
               if (throwOnRead) throw new Error("d1 read boom");
               const [since, limit] = args;

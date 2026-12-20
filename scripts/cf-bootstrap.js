@@ -84,12 +84,13 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   const kv = await ensureKv({ account, token, title: env.KV_TITLE || DEFAULTS.kvTitle, presetId: env.CLOUDFLARE_NAMESPACE_ID, fetchImpl });
   // P-33 硬保证（Cue 1946）：哈希盐只认部署级环境变量 IP_HASH_SALT（或 SUB_TOKEN），
   // bootstrap 不再往 KV 写盐——KV 最终一致、没有 CAS，写后回读确认不了各 PoP 读到同一把。
-  // 本地能看到的配置来源只有本次 env 与仓库已提交的 wrangler.toml；都没有时明确告警：
-  // 反馈接口将回 503，直到在 Pages 环境变量里配好 IP_HASH_SALT 并重新部署。
-  const saltConfigured = [env.IP_HASH_SALT, env.SUB_TOKEN].some((v) => String(v || "").trim().length >= 16)
-    || [...committed.matchAll(/(?:IP_HASH_SALT|SUB_TOKEN)\s*=\s*"([^"]*)"/g)].some((m) => m[1].trim().length >= 16);
+  // Cue 2030 口径：configured 只认本次 bootstrap 运行 env 里的盐。已提交 wrangler.toml 里
+  // 写了盐也不计入——生成文件只渲染绑定与 SUB_PUBLIC，盐不会被带上部署，计入会误报就绪；
+  // 也绝不把盐写进生成文件（SUB_TOKEN 更是管理 token 本身）。在 Pages 环境变量（机密）里
+  // 配好的盐运行时照常生效，本脚本在 CI 里看不到面板机密，缺席只告警不中断部署。
+  const saltConfigured = [env.IP_HASH_SALT, env.SUB_TOKEN].some((v) => String(v || "").trim().length >= 16);
   if (!saltConfigured) {
-    console.warn("未检测到 IP_HASH_SALT/SUB_TOKEN 环境盐配置：测速/IP 反馈接口将回 503，请在 Pages 环境变量里配置 IP_HASH_SALT（至少 16 位随机串）后重新部署");
+    console.warn("未在本次运行环境检测到 IP_HASH_SALT/SUB_TOKEN 盐配置（仓库已提交 wrangler.toml 里的盐不计入、也不会随生成文件部署）：请确认已在 Pages 环境变量里配置 IP_HASH_SALT（至少 16 位随机串）并重新部署，两处都不达标时测速/IP 反馈回 503");
   }
   const salt = { configured: saltConfigured };
   // 只有原作者账号里才有仓库里写死的 D1 id；复刻者账号查不到会自动新建

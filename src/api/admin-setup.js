@@ -30,6 +30,9 @@ function setupCodeOk(env, candidate) {
 // （第 5 行落库即锁定），正确码发 token 前也须先以同一条件 INSERT 占位（负值 at 行，
 // 不计失败数）：锁已成立时占位落不进、直接 429 且不落 token。单语句在 D1/SQLite 内原子
 // 执行，「判失败数 <5」与「本行落库」不可分割，跨 isolate 并发也不丢数。
+// Cue 2030：正确码 claim 还须独占——条件插入同时要求不存在在途 claim 与已发行标记
+// （at=0 永久行），两个正确请求并发至多一个 claim 落库；胜者写 token 成功后把 claim
+// 转成已发行标记，败者不会在 KV 最终一致窗口内读不到新 token 时再发行一遍并覆盖。
 // Cue 1946 复核收口：未绑 D1 时不再回退 KV 计数——KV 是最终一致的、没有全局原子锁，
 // 靠它无法承诺「错码不超过 5 次」的硬保证，所以没绑 SPEED_DB 的部署直接拒绝网页设置
 // （回 503），请绑定 D1 或直接设置 SUB_TOKEN 环境变量。设置码建议 16 位以上随机串
@@ -37,6 +40,9 @@ function setupCodeOk(env, candidate) {
 const SETUP_MAX_FAILURES = 5;
 const SETUP_WINDOW_MS = 15 * 60 * 1000;
 const SETUP_LOCK_MS = 15 * 60 * 1000;
+// 在途 claim 有效期：claim 落库后若请求死在写 token 之前（崩溃/超时），其负行只挡
+// TTL 这么久，不会把网页设置永久锁住；写 token 成功即转永久已发行标记（at=0），不再受 TTL 约束。
+const SETUP_CLAIM_TTL_MS = 15 * 60 * 1000;
 
 function setupAttemptsUnavailable(error) {
   const err = new Error("setup attempts unavailable");
@@ -105,33 +111,94 @@ async function d1RecordSetupFailure(env, now) {
   return blockedUntil;
 }
 
-// 正确码发 token 前的原子占位：与错误落行共用同一条件语句——锁已成立（窗口内失败 ≥5）时
-// 占位落不进，本次正确码必须拒绝，即便它在读锁定判定时还读到旧快照、锁在之后才由第 5 次
-// 错误落库成立。
+// 正确码 claim 的条件插入（Cue 2030 发 token 线性化点）：与错误落行同为单语句原子门控，
+// 在「窗口内失败 <5」之外还要求不存在在途 claim（负值 at 行未过期）和已发行标记（at=0）。
+// 两个正确请求并发时至多一条 claim 落库；败者按 diagnostics 分流：已发行回 403、
+// 在途回 409、失败锁回 429（见 handleAdminSetupPost）。即便胜者已清表并在写 KV 的途中，
+// 其 claim 负行仍在，败者在此就被挡住，不会等胜者写完、KV 又还没传播到败者 PoP 时
+// 读到「未设置」再成功一遍并覆盖胜者的 token。
+async function d1ConditionalClaim(env, now) {
+  // 在途 claim 判定：负行 at=-t0 在 now-t0 < TTL 时仍在途，即 at < -(now-TTL) = TTL-now。
+  const result = await env.SPEED_DB.prepare(
+    "INSERT INTO setup_failures(at) SELECT ? WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ? AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at = 0 OR (at < 0 AND at < ?))",
+  ).bind(-now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES, SETUP_CLAIM_TTL_MS - now).run();
+  return Number(result?.meta?.changes || 0);
+}
+
+// claim 落不进之后的归因读：只决定回哪种拒绝文案/状态码，不参与是否发 token 的判定
+// （判定已在上面那条条件插入里原子完成），读失败按设置不可用向上抛回 503。
+async function d1SetupClaimState(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  let rows;
+  try {
+    rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at <= 0 ORDER BY at DESC").bind().all();
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+  const times = (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v));
+  if (times.includes(0)) return { state: "issued" };
+  const activeClaims = times.filter((at) => at < 0 && now + at < SETUP_CLAIM_TTL_MS);
+  if (activeClaims.length > 0) {
+    const latestClaimAt = Math.max(...activeClaims.map((at) => -at));
+    return { state: "in_progress", retryAfterMs: Math.max(1, SETUP_CLAIM_TTL_MS - (now - latestClaimAt)) };
+  }
+  return { state: "none" };
+}
+
+// best-effort 释放本次 claim：清表被拒/出错、写 token 失败恢复后调用。释放再失败只告警——
+// 负行到期（TTL）后自动失效，不会永久挡住重试；但这条路径上 token 尚未落 KV。
+async function d1ReleaseClaimBestEffort(env, claimAt) {
+  try {
+    await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+    await env.SPEED_DB.prepare("DELETE FROM setup_failures WHERE at = ?").bind(claimAt).run();
+  } catch (error) {
+    console.warn(`setup claim release failed: ${error?.message || error}`);
+  }
+}
+
+// 写 token 成功后把 claim 负行转成 at=0 已发行标记（永久行，清理不删它）：之后的正确请求
+// 在 claim 门控处即被挡（回 403），不依赖最终一致的 KV 有没有读到胜者的 token。
+// 标记更新失败只告警：token 已在 KV 里，claim 负行到期后失效，由 setupLocked 以 KV 为准。
+async function d1MarkClaimIssued(env, claimAt) {
+  try {
+    await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+    await env.SPEED_DB.prepare("UPDATE setup_failures SET at = 0 WHERE at = ?").bind(claimAt).run();
+  } catch (error) {
+    console.warn(`setup issuance marker failed: ${error?.message || error}`);
+  }
+}
+
 async function d1ClaimCorrectAttempt(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   let changes;
   try {
-    changes = await d1ConditionalAppend(env, -now, now);
+    changes = await d1ConditionalClaim(env, now);
   } catch (error) {
     throw setupAttemptsUnavailable(error);
   }
   await d1PruneSetupRows(env, now);
-  if (changes > 0) return { claimed: true, blockedUntil: 0 };
+  if (changes > 0) return { claimed: true, blockedUntil: 0, claimAt: -now };
+  const claimState = await d1SetupClaimState(env, now);
+  if (claimState.state === "issued") return { claimed: false, state: "issued", blockedUntil: 0 };
+  if (claimState.state === "in_progress") {
+    return { claimed: false, state: "in_progress", retryAfterMs: claimState.retryAfterMs, blockedUntil: 0 };
+  }
   const blockedUntil = await d1SetupBlockedUntil(env, now);
-  return { claimed: false, blockedUntil: blockedUntil > now ? blockedUntil : now + 1000 };
+  return { claimed: false, state: "locked", blockedUntil: blockedUntil > now ? blockedUntil : now + 1000 };
 }
 
 async function d1ClearSetupAttempts(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   try {
-    // 条件清表（Cue 2008）：token 写在清表之后，清表被拒时 token 根本还没落 KV、无需回滚。
-    // 单语句内复查窗口内正失败数，满 5 条（锁已在 claim 与清表之间成立）时删 0 行；
-    // 成功时删窗口内正失败行 + 本次占位行（at=-now），changes-1 即本次删掉的正失败行数，
-    // 写 token 万一失败调用方据此把计数恢复回去。
+    // 条件清表（Cue 2008 只删正行修订于 2030）：token 写在清表之后，清表被拒时 token
+    // 根本还没落 KV、无需回滚。单语句内复查窗口内正失败数，满 5 条（锁已在 claim 与清表
+    // 之间成立）时删 0 行；成功时只删窗口内正失败行，本次 claim 负行保留——它在写 token
+    // 期间仍挡住另一个正确请求，写成功后转 at=0 已发行标记，changes 即删掉的正失败行数，
+    // 写 token 万一失败调用方据此把计数恢复回去。changes=0 有两种可能（锁成立被拒，或
+    // 窗口本无失败行），由调用方回读锁定状态区分。
     const result = await env.SPEED_DB
-      .prepare("DELETE FROM setup_failures WHERE ((at > ? AND at > 0) OR at = ?) AND (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?")
-      .bind(now - SETUP_WINDOW_MS, -now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES)
+      .prepare("DELETE FROM setup_failures WHERE ((at > ? AND at > 0)) AND (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?")
+      .bind(now - SETUP_WINDOW_MS, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES)
       .run();
     return result?.meta?.changes ?? 0;
   } catch (error) {
@@ -235,47 +302,76 @@ export async function handleAdminSetupPost(request, env) {
     if (token.length > MAX_TOKEN_LENGTH) {
       return jsonResponse({ error: `管理 token 至多 ${MAX_TOKEN_LENGTH} 位` }, 400);
     }
-    // 原子占位门控：读判定时锁未成立、但第 5 次错误已在此前落库的正确码同样在此被拒，不落 token。
+    // 原子占位门控（Cue 2030）：claim 条件插入同时挡住已成立的失败锁、在途的另一个正确
+    // 请求与已发行标记——读判定时锁未成立、但第 5 次错误已在此前落库的正确码同样在此被拒，
+    // 不落 token。已发行回 403、在途回 409、失败锁回 429。
     const claim = await d1ClaimCorrectAttempt(env, now);
     if (!claim.claimed) {
+      if (claim.state === "issued") {
+        return jsonResponse({ error: "管理 token 已设置，无需重复设置" }, 403);
+      }
+      if (claim.state === "in_progress") {
+        const retryAfter = Math.max(1, Math.ceil((claim.retryAfterMs || 1000) / 1000));
+        return jsonResponse({ error: `设置正在进行中，请在 ${retryAfter}s 后重试` }, 409);
+      }
       const retryAfter = Math.ceil((claim.blockedUntil - now) / 1000);
       return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
     }
-    // 顺序要点（Cue 2008）：claim → 快照失败行 → 条件清表 → 写 token。
-    // 清表是线性化点：清表被拒（changes=0，锁在 claim 与清表之间成立）或清表出错时，
-    // token 尚未写入 KV，直接回 429/503，不存在「已写 token 要回滚」的路径——回滚删除
-    // 失败留 token 的分支从结构上消失。锁状态回读只为算重试秒数，回读失败退回最长锁时长，
-    // 不影响拒绝决定。
-    const failureTimes = await d1ListFailureTimes(env, now);
-    const cleared = await d1ClearSetupAttempts(env, now);
+    // 顺序（Cue 2008/2030）：claim → 快照失败行 → 条件清表（只删正失败行，claim 负行保留
+    // 到写 token 之后）→ 写 token。快照/清表本身出错回 503 前先释放 claim，token 尚未落 KV，
+    // 不存在「已写 token 要回滚」的路径——回滚删除失败留 token 的分支从结构上消失。
+    let failureTimes;
+    try {
+      failureTimes = await d1ListFailureTimes(env, now);
+    } catch (error) {
+      await d1ReleaseClaimBestEffort(env, claim.claimAt);
+      throw error;
+    }
+    let cleared;
+    try {
+      cleared = await d1ClearSetupAttempts(env, now);
+    } catch (error) {
+      await d1ReleaseClaimBestEffort(env, claim.claimAt);
+      throw error;
+    }
     if (cleared === 0) {
-      let blockedNow = 0;
+      // changes=0 可能是锁在 claim 与清表之间成立被拒，也可能是窗口本无失败行；回读区分：
+      // 已锁定或回读出错（无法确认未锁定）都保守回 429 并释放 claim；确认未锁定才继续写。
+      let blockedNow;
       try {
         blockedNow = await d1SetupBlockedUntil(env, now);
       } catch {
-        blockedNow = 0;
+        await d1ReleaseClaimBestEffort(env, claim.claimAt);
+        return jsonResponse({ error: `设置码错误次数过多，请在 ${Math.ceil(SETUP_LOCK_MS / 1000)}s 后重试` }, 429);
       }
-      if (!(blockedNow > now)) blockedNow = now + SETUP_LOCK_MS;
-      const retryAfter = Math.ceil((blockedNow - now) / 1000);
-      return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+      if (blockedNow > now) {
+        await d1ReleaseClaimBestEffort(env, claim.claimAt);
+        const retryAfter = Math.ceil((blockedNow - now) / 1000);
+        return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+      }
     }
     // 清表成功后写 token。写失败时把失败行按快照恢复（含快照后至清表间并发落入而被删的
-    // 正失败行：以 changes-1 为准补足，时间戳用 now，锁定只会更保守），计数不丢、同码
-    // 可重试；恢复插入再失败属双故障，token 仍不落库、仅计数恢复不完整（残余见自报）。
+    // 正失败行：以 cleared 为准补足，时间戳用 now，锁定只会更保守）并释放 claim，计数不丢、
+    // 同码可重试；恢复插入再失败属双故障，token 仍不落库、仅计数恢复不完整（残余见自报）。
     try {
       await env.SUB_KV.put(KV_ADMIN_TOKEN_KEY, await sha256Hex(token));
     } catch (error) {
       const restoreTimes = [...failureTimes];
-      const deletedPositives = Math.max(0, cleared - 1);
+      const deletedPositives = Math.max(0, cleared);
       while (restoreTimes.length < deletedPositives) restoreTimes.push(now);
       try {
         await d1RestoreFailureTimes(env, restoreTimes);
       } catch (restoreError) {
         console.warn(`setup failure restore failed: ${restoreError?.message || restoreError}`);
+        await d1ReleaseClaimBestEffort(env, claim.claimAt);
         throw setupAttemptsUnavailable(restoreError);
       }
+      await d1ReleaseClaimBestEffort(env, claim.claimAt);
       throw setupAttemptsUnavailable(error);
     }
+    // 写 token 成功：claim 转成 at=0 已发行标记（永久行）。之后任何正确请求都在 claim 门控
+    // 处被挡（403），即便它的 PoP 还没从 KV 读到胜者的 token，也不会再发行一遍覆盖。
+    await d1MarkClaimIssued(env, claim.claimAt);
     return jsonResponse({ ok: true });
   } catch (error) {
     console.warn(`admin setup unavailable: ${error?.message || error}`);
