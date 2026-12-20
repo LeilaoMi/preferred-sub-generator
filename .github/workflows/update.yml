@@ -41,7 +41,8 @@ jobs:
           DST=sources/edge/manual.txt
           # P-08: 按 best-ips.txt 文件自己的最后变更时间算年龄（全量历史 + 路径限定 log）。
           # 陈旧超过 14 天就跳过同步、沿用仓库现有 manual.txt，不让旧快照覆盖掉人工维护的置顶；
-          # 时间算不出来时打 warning 仍同步（不因取时间失败误停），请人工确认。
+          # 时间算不出来（git log 失败/空）同样跳过同步——无法确认新鲜度时不能让可能陈旧的快照覆盖
+          # manual.txt，这是 fail-closed：宁可本轮沿用旧名单，也不要静默用过期名单替换人工维护的置顶。
           SKIP_SYNC=0
           if [ -s "$SRC" ]; then
             FILE_TS=$(git -c safe.directory="$PWD/cf-termux-pick" -C cf-termux-pick log -1 --format=%ct -- best-ips.txt 2>/dev/null || echo "")
@@ -52,7 +53,8 @@ jobs:
                 SKIP_SYNC=1
               fi
             else
-              echo "::warning::cf-termux-pick best-ips.txt 无法确定最后更新时间，本次仍同步，请人工确认"
+              echo "::warning::cf-termux-pick best-ips.txt 无法确定最后更新时间（git log 无输出），按无法确认新鲜度处理，跳过同步，沿用现有 manual.txt，请人工确认"
+              SKIP_SYNC=1
             fi
           fi
           if [ "$SKIP_SYNC" -eq 1 ]; then

@@ -268,7 +268,7 @@ test("ip feedback POST accepts unreachable probes flagged ok:false", async () =>
   assert.equal(scores.get("1.1.1.1").unreachable, false);
 });
 
-test("ranking drops unreachable nodes but falls back when all are unreachable", () => {
+test("ranking drops unreachable nodes; all-unreachable returns empty (P-21: 判死端口不输出)", () => {
   const nodes = [{ address: "a" }, { address: "b" }, { address: "c" }];
   const scores = new Map([
     ["a", { rtt: 10, samples: 2, failed: 0, unreachable: false }],
@@ -284,7 +284,7 @@ test("ranking drops unreachable nodes but falls back when all are unreachable", 
     ["b", { rtt: null, samples: 0, failed: 4, unreachable: true }],
     ["c", { rtt: null, samples: 0, failed: 5, unreachable: true }],
   ]);
-  assert.deepEqual(rankNodesByScore(nodes, allBad).map((node) => node.address), ["a", "b", "c"]);
+  assert.deepEqual(rankNodesByScore(nodes, allBad).map((node) => node.address), []);
 });
 
 test("best reports how many unreachable nodes were dropped", async () => {

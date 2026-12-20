@@ -123,13 +123,15 @@ export function decorateMeasured(node, score) {
 // 两池模型（2026-10-12）：
 // 池 A：Leo 实测 ok 的节点，按实测 RTT 升序——这是唯一真实信号，快者先。
 // 池 B：其余过审节点（6 小时内验证活着），保持池顺序——不假装知道快慢。
-// 实测判死的直接剔除；若全部判死则保留原列表（订阅不断流）。
+// 实测判死的直接剔除；全部判死时返回空，不再退回含判死节点的原列表（P-21 续修：
+// 判死端口不得输出，调用方按显式空结果处理）。
 export function orderNodesByMeasurement(nodes, scores, options = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const rttDropMs = resolveRttDropMs(options);
 
-  const alive = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
-  const base = alive.length > 0 ? alive : list;
+  // P-21 续修：评分口径必须与输出端口一致——节点端口已在上游统一为偏好端口时，
+  // 这里按输出端口查到的判死成绩直接剔除；全部判死返回空，不把判死节点当可用输出。
+  const base = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
 
   const measured = [];
   const rest = [];
@@ -164,11 +166,10 @@ export function sampleNodes(nodes, { limit, scores, random = Math.random, rttDro
   const list = Array.isArray(nodes) ? nodes : [];
   const dropMs = rttDropMs ?? readRttDropMs(env || {});
 
-  // 与排序模式相同口径：本地实测判死的剔除；若全部判死则保留全量，避免订阅被清空
+  // 与排序模式相同口径：本地实测判死的剔除；全部判死返回空，不再保留含判死节点的全量（P-21 续修）
   let base = list;
   if (scores && scores.size > 0) {
-    const filtered = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
-    if (filtered.length > 0) base = filtered;
+    base = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
   }
 
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0
@@ -259,9 +260,10 @@ export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, 
   // fill=false（开了落地白名单）：没实测过的节点证明不了落地，不拿来补位
   const filler = fill && verified.length < floor ? rest.slice(0, floor - verified.length) : [];
   let result = [...verified, ...filler];
-  // 全部被判死时默认保留原列表，订阅不断流。
+  // 全部被判死时：allowEmptyFallback 只兜未判死的节点，判死端口永不进回退名单（P-21 续修）；
+  // 全判死则保持空，由上层返回显式空结果（503）而不是发判死节点。
   // P-22: 开了落地白名单的 /sub 传 allowEmptyFallback=false——静默退回未过滤列表等于白名单失效，
   // 宁可让上层返回显式空结果错误（503），也不发一池落点不符的节点冒充白名单生效。
-  if (result.length === 0 && allowEmptyFallback) result = list.slice();
+  if (result.length === 0 && allowEmptyFallback) result = list.filter((node) => !isDead(node));
   return result.slice(0, cap);
 }

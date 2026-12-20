@@ -14,20 +14,29 @@ export const SNAPSHOT_MIN = 10;
 
 function rankList(entries, portOf, { now, rttDropMs }) {
   const scores = summarizeIpScores(entries, { now });
-  const list = [];
+  const byOutputKey = new Map();
   for (const [key, score] of scores) {
     if (!isMeasuredOk(score, rttDropMs)) continue;
     const address = score.address || String(key).split("|")[0];
-    list.push({
+    const exactPort = validPort(score.port);
+    const item = {
       address,
       // P-21: 成绩条目自带端口时用成绩端口，不再按地址从池里回填第一个端口
-      port: validPort(score.port) ?? portOf(address),
+      port: exactPort ?? portOf(address),
       rtt: Math.round(score.rtt * 10) / 10,
       colo: score.colo || "",
       successRate: score.successRate,
       rank: score.rank,
-    });
+    };
+    // P-21 续修：无端口旧记录的聚合分经 portOf 回填后可能与精确端口分落到同一输出端口，
+    // 快照里只保留精确端口那份，避免同一 IP+端口重复条目带着混合聚合分混进来
+    const outKey = `${address}|${item.port}`;
+    const prev = byOutputKey.get(outKey);
+    if (!prev || (prev.bare && exactPort != null)) {
+      byOutputKey.set(outKey, { item, bare: exactPort == null });
+    }
   }
+  const list = [...byOutputKey.values()].map(({ item }) => item);
   list.sort((a, b) => a.rank - b.rank || a.rtt - b.rtt);
   return list.slice(0, SNAPSHOT_MAX);
 }

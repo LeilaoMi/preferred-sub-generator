@@ -36,12 +36,12 @@ test("sampleNodes drops locally unreachable nodes but keeps measured decoration"
   assert.equal(measured.userColo, "HKG");
 });
 
-test("sampleNodes keeps pool when every node is marked unreachable", () => {
+test("sampleNodes returns empty when every node is marked unreachable (P-21: 判死端口不输出)", () => {
   const scores = new Map(nodes.map((node) => [node.address, { unreachable: true, failed: 5, samples: 0 }]));
 
   const sampled = sampleNodes(nodes, { limit: 3, scores, random: sequencedRandom([0.2, 0.4, 0.6, 0.8]) });
 
-  assert.equal(sampled.length, 3);
+  assert.equal(sampled.length, 0);
 });
 
 test("sampleWeight: measured nodes get 3, others get 1", () => {
@@ -100,10 +100,10 @@ test("orderNodesByMeasurement drops nodes above the rtt threshold", () => {
   assert.equal(ranked2[1].address, "2.2.2.2");
 });
 
-test("orderNodesByMeasurement drops unreachable nodes but never empties the list", () => {
+test("orderNodesByMeasurement drops unreachable nodes; all-dead returns empty (P-21: 判死端口不输出)", () => {
   const scores = new Map(nodes.map((node) => [node.address, { unreachable: true }]));
   const ranked = orderNodesByMeasurement(nodes, scores);
-  assert.equal(ranked.length, 4);
+  assert.equal(ranked.length, 0);
 });
 
 test("isMeasuredOk is the single source of truth for usable measurements", () => {
@@ -168,8 +168,11 @@ test("selectVerifiedNodes: 实测 ok > 手动置顶 > 补齐，判死剔除，�
   assert.deepEqual(strict.map((n) => n.address), ["b", "d", "c"]);
 });
 
-test("selectVerifiedNodes: 全部判死时回退原列表", () => {
-  const pool = [{ address: "a" }];
+test("selectVerifiedNodes: 全部判死时不回退含判死节点的原列表 (P-21)", () => {
+  const pool = [{ address: "a" }, { address: "b" }];
   const scores = new Map([["a", { unreachable: true }]]);
-  assert.equal(selectVerifiedNodesForTest(pool, scores, { minNodes: 0 }).length, 1);
+  // a 判死剔除；b 无成绩不是判死，fill 关闭时不应凭空补位，结果为空而不是把 a 发出去
+  assert.deepEqual(selectVerifiedNodesForTest(pool, scores, { minNodes: 0, fill: false, allowEmptyFallback: false }), []);
+  // allowEmptyFallback 只兜未判死节点：a 不在内，b 在内（此前是整表回退含判死节点）
+  assert.deepEqual(selectVerifiedNodesForTest(pool, scores, { minNodes: 0, fill: false, allowEmptyFallback: true }).map((n) => n.address), ["b"]);
 });

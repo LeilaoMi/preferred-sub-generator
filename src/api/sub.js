@@ -318,6 +318,10 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
     console.log(`readBestIps failed: ${error?.message || error}`);
     nodes = [];
   }
+  // P-21 续修：偏好端口在读池后立刻统一，待验证池合并、countOk、新鲜度兜底和最终选择都按输出端口查成绩，
+  // 不再出现「先按原端口选中并装饰、再改成偏好端口输出」的错配。快照兜底节点没有 ports 数组、按自身端口评分，不受影响。
+  const portOrder = getPreferredPortOrder(env);
+  nodes = nodes.map((node) => withPreferredPort(node, portOrder));
   const rankOff = url.searchParams.get("rank") === "off";
   // ?isp=ct|cu|cm 分运营商订阅：只用该运营商探针的国内实测排序；缺省为三网综合
   // edgetunnel 的 sub:// 只取域名（url.origin），带不了 ?isp=，所以默认运营商也可用 GitHub 变量 SUB_DEFAULT_ISP 设置
@@ -343,6 +347,7 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       const nodeKey = (node) => ipScoreKey(node.address, validPort(node.port) ?? 443);
       const known = new Set(nodes.map(nodeKey));
       const pending = (await readPendingCnIps(env.SUB_KV).catch(() => []))
+        .map((node) => withPreferredPort(node, portOrder))
         .filter((node) => !known.has(nodeKey(node)) && isMeasuredOk(scoreForNode(scores, node), dropMs))
         .map(({ pendingCn, ...node }) => ({ ...node, name: node.address, source: node.source }));
       nodes = [...nodes, ...pending];
@@ -374,8 +379,7 @@ async function buildSub(request, env, url, edgeProbe, options = {}) {
       scores = null;
     }
   }
-  // P1-3: SUB_PREFERRED_PORTS 可覆盖端口顺序
-  const portOrder = getPreferredPortOrder(env);
+  // P1-3: SUB_PREFERRED_PORTS 可覆盖端口顺序（portOrder 已在读池后统一应用，见上）
   // 先过滤（TLS 端口不匹配）再截断，避免坏节点占满名额后返回空
   const coloFilter = filterNodesByColo(nodes, colos);
   const colosFiltered = dropTlsPortMismatch(

@@ -24,7 +24,7 @@
 | `n` | 节点数，最多 50 |
 | `ip6=1` | 在末尾追加 IPv6 独立池（未实测，不占 `n` 名额）；开落地白名单时只追加能证明落地的节点 |
 | `colo` | 只保留指定落地机房，逗号分隔（最多 10 个），`auto` 表示请求者当前接入点；`/sub` 无匹配返回 503 `COLO_NO_MATCH`（不再回退全量），`/best` 则回退并在 `filter.fallback` 标明；edgetunnel 探测豁免此显式失败 |
-| `rank=off` | 关闭按实测排序，按候选池原顺序输出；仍受落地白名单约束（只输出已证明落地的节点，无证明节点返回 503） |
+| `rank=off` | 关闭按实测排序，按候选池原顺序输出（仍受最多 50 个上限）；仍受落地白名单约束（只输出已证明落地的节点，无证明节点返回 503） |
 | `mode=sample` | 从候选池加权随机抽样（有实测的权重更高）；开落地白名单时只从已证明落地的节点抽样；其他 `mode` 值返回 400 |
 | `wrap` | `v2rayng` / `base64` 输出按固定宽度换行 |
 | `t` | 只读 token（也可用 `Authorization: Bearer`） |
@@ -34,7 +34,7 @@
 
 **edgetunnel 探测旁路**：请求同时满足 `host=example.com`、`uuid=00000000-0000-4000-8000-000000000000`、UA 含 `edgetunnel` 时，免 token 返回 base64 占位订阅（最多 30 个节点），按「子域名 → Pages `SUB_DEFAULT_ISP` → China Probe 写入 KV 的默认运营商」决定排序用的运营商，在边缘缓存 5 分钟；生成失败时退回国内快照（同样过落地白名单与默认运营商口径）；快照过滤后为空时返回 503 `NO_AVAILABLE_NODES` 且不缓存，不再返回可缓存 5 分钟的 200 空正文。
 
-错误码：`NO_AVAILABLE_NODES`（503，无可用节点：落地白名单下全判死或快照为空）、`COLO_NO_MATCH`（503，`/sub` 的 `colo` 零命中）、`UNSUPPORTED_MODE`（400）、`UNSUPPORTED_TRANSPORT`（400，非 ws 节点）、`UNSUPPORTED_SUBSCRIPTION_TYPE`（400）。
+错误码：`NO_AVAILABLE_NODES`（503，无可用节点：落地白名单下全判死、全部节点在输出端口被实测判死或快照为空；判死端口不通过任何回退名单输出）、`COLO_NO_MATCH`（503，`/sub` 的 `colo` 零命中）、`UNSUPPORTED_MODE`（400）、`UNSUPPORTED_TRANSPORT`（400，非 ws 节点）、`UNSUPPORTED_SUBSCRIPTION_TYPE`（400）。
 
 **落地白名单口径（`SUB_LANDING`）**：开启时是输出约束——默认排名只输出能证明落地在白名单内的实测 ok 节点，`mode=sample` 只从已证明节点抽样，`ip6=1` 追加只收带机房信息且证明在白名单内的 v6 节点（当前 v6 池没有机房信息，开白名单时不追加）；约束下无可用节点返回 503，不退回全量。例外：未被证明在白名单外的手动置顶仍保留，被证明落点在外的手动置顶剔除。`/sub?rank=off` 只关排序、不豁免白名单；`/best` 不应用落地白名单（只按实测排序与 `colo` 参数过滤，`rank=off` 拉全池供本机实测）。
 

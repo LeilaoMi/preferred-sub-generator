@@ -55,4 +55,4 @@ sv-enable crond          # 装完需重开一次 Termux
 
 把你确认能用的 IP 或优选域名写进 `sources/edge/manual.txt`（每行一个，`IP`、`IP:端口` 或 `域名:端口`）。即使美国初筛连不上，它们也会留在候选池里，订阅时排在国内实测节点之后、补位节点之前。
 
-> 注意：Update 工作流运行时会用仓库主人自己的 `<你的用户名>/cf-termux-pick` 仓库的 `best-ips.txt` 替换 `manual.txt` 中**所有非注释行**（包括域名和 `host:端口` 条目），只在当次运行中生效，不提交；拉取失败、`best-ips.txt` 没有可用行、或该文件 14 天以上没有更新时才使用仓库里的内容（日志打 warning；文件时间取不到时仍同步并打 warning）。想让仓库里的 `manual.txt` 生效，需要在 `update.yml` 中停用「Sync best-ips to manual source」这一步。
+> 注意：Update 工作流运行时会用仓库主人自己的 `<你的用户名>/cf-termux-pick` 仓库的 `best-ips.txt` 替换 `manual.txt` 中**所有非注释行**（包括域名和 `host:端口` 条目），只在当次运行中生效，不提交；拉取失败、`best-ips.txt` 没有可用行、该文件 14 天以上没有更新、或文件更新时间取不到时才使用仓库里的内容（日志打 warning；取不到时间按无法确认新鲜度处理，跳过同步）。想让仓库里的 `manual.txt` 生效，需要在 `update.yml` 中停用「Sync best-ips to manual source」这一步。

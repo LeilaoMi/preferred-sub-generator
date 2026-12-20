@@ -309,7 +309,8 @@ test("P-22 landing-active empty result is explicit 503 in /sub; selectVerifiedNo
   assert.match(await open.text(), /1\.1\.1\.1/);
   const dead = new Map([["1.1.1.1", { unreachable: true }]]);
   assert.deepEqual(selectVerifiedNodes([{ address: "1.1.1.1" }], dead, { allowEmptyFallback: false }), []);
-  assert.equal(selectVerifiedNodes([{ address: "1.1.1.1" }], dead).length, 1);
+  // P-21 续修：默认回退也不再发判死节点——单节点判死时回退过滤后为空
+  assert.equal(selectVerifiedNodes([{ address: "1.1.1.1" }], dead).length, 0);
 });
 
 test("P-19 edge fallback uses CN_PROBE_STATE defaultIsp like the main path", async () => {

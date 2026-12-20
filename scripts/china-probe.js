@@ -167,8 +167,11 @@ const RELAY_US_SHARE = 0.4;
 // 选目标：手动置顶 + 上次国内 ok 的（保持新鲜）优先；再给「有 IP 通过的 /24」里没测过的 IP 一份额度；
 // 其余按游标轮转，死网段只留少量探索额度，省下的额度给别的网段，保证整池定期都被测到
 export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts = NON_TLS_PORTS, mode = "ping", now = Date.now() } = {}) {
-  const okBefore = new Set(previousEntries.filter((e) => e.ok).map((e) => e.address));
-  const testedBefore = new Set(previousEntries.map((e) => e.address));
+  // P-21 续修：保鲜/已测状态按 IP+端口记——443 测过不能让同 IP 的 8443 被当成「测过」跳过它的份额；
+  // 无端口旧记录按默认 443 归桶。网段死活统计（subnetStats）仍按网段，是调度启发式不是成绩。
+  const targetKey = (node) => `${node.address}|${Number(node.port) || 443}`;
+  const okBefore = new Set(previousEntries.filter((e) => e.ok).map((e) => targetKey(e)));
+  const testedBefore = new Set(previousEntries.map((e) => targetKey(e)));
   const stats = subnetStats(previousEntries, now);
   const isDead = (address) => {
     const st = stats.get(subnetKey(address));
@@ -178,7 +181,6 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   const seen = new Set();
   const out = [];
   // P-21: 目标按 IP+端口去重——同 IP 不同端口是两个要分别测的目标，不能只测其一就把成绩借给另一个
-  const targetKey = (node) => `${node.address}|${Number(node.port) || 443}`;
   const push = (node) => {
     const key = targetKey(node);
     if (out.length >= budget || seen.has(key)) return false;
@@ -192,18 +194,18 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   const ipOnly = pool.filter((n) => /^[0-9a-fA-F:.]+$/.test(String(n?.address || "")) && !badPorts.has(Number(n?.port) || 443));
   ipOnly.filter((n) => n.source === "edge-manual").forEach(push);
   const keepFresh = Math.floor(budget / 3);
-  ipOnly.filter((n) => okBefore.has(n.address)).slice(0, keepFresh).forEach(push);
+  ipOnly.filter((n) => okBefore.has(targetKey(n))).slice(0, keepFresh).forEach(push);
   // P-24: 固定份额给「没测过的待验证池节点」——美国反代（relay-*）和直进池的 cmliu 等
   // 都在 CN_PENDING_IPS 里带 pendingCn，只认 relay- 前缀会让后者永远轮不到固定份额
   const relayCap = out.length + Math.floor(budget * RELAY_US_SHARE);
   for (const node of ipOnly) {
     if (out.length >= relayCap) break;
-    if (node.pendingCn && !testedBefore.has(node.address) && !isDead(node.address)) push(node);
+    if (node.pendingCn && !testedBefore.has(targetKey(node)) && !isDead(node.address)) push(node);
   }
   const goodCap = out.length + Math.floor(budget * GOOD_SUBNET_SHARE);
   for (const node of ipOnly) {
     if (out.length >= goodCap) break;
-    if (isGood(node.address) && !testedBefore.has(node.address)) push(node);
+    if (isGood(node.address) && !testedBefore.has(targetKey(node))) push(node);
   }
   const start = ipOnly.length ? cursor % ipOnly.length : 0;
   const rotated = [...ipOnly.slice(start), ...ipOnly.slice(0, start)];
