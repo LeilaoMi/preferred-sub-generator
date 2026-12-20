@@ -188,19 +188,9 @@ export async function checkCandidates(candidates, ports, { checkOne = checkEdge,
   }
 
   await Promise.all(Array.from({ length: Math.min(concurrency, tasks.length) }, worker));
-  const sorted = results.sort((a, b) => {
-    // 优先按带宽(speed)降序：有带宽数据的排前面，带宽高的优先
-    // 无 speed 的回退按延迟升序，保持对 text/json 源的兼容
-    const aSpeed = a.speed == null ? null : (Number.isFinite(Number(a.speed)) ? Number(a.speed) : null);
-    const bSpeed = b.speed == null ? null : (Number.isFinite(Number(b.speed)) ? Number(b.speed) : null);
-    if (aSpeed !== null || bSpeed !== null) {
-      if (aSpeed === null) return 1;   // 无带宽的排后面
-      if (bSpeed === null) return -1;  // 有带宽的排前面
-      if (aSpeed !== bSpeed) return bSpeed - aSpeed;  // 带宽高的优先
-    }
-    // 都无带宽或带宽相同时，按延迟升序
-    return a.latency - b.latency;
-  });
+  // P-23: 只按本轮实测延迟升序。第三方自报 speed 是别人自己的口径（CSV 的 MB/s 与
+  // 本机实测 Mbps 还混过单位），不能决定入池排序；speed 字段照常带出，仅作展示/统计。
+  const sorted = results.sort((a, b) => a.latency - b.latency);
   // 计数挂在返回数组的 unreachable 属性上（调用方可读；设为不可枚举，
   // 既有 deepStrictEqual 断言不受影响，JSON 序列化时也不带出）。
   Object.defineProperty(sorted, "unreachable", { value: unreachable, enumerable: false });

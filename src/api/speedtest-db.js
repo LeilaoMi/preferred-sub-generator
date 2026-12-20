@@ -121,15 +121,25 @@ export async function insertFeedback(env, entry) {
     throw new Error("speed feedback storage is at capacity");
   }
 
-  const existing = await env.SUB_KV.get(FEEDBACK_KEY);
-  let list = [];
-  if (existing) {
-    try { list = JSON.parse(existing); } catch { list = []; }
-  }
-  if (!Array.isArray(list)) list = [];
-  list.unshift({ ...entry, ip: undefined });
-  await env.SUB_KV.put(FEEDBACK_KEY, JSON.stringify(list.slice(0, KV_MAX_ENTRIES), null, 2));
-  return "kv";
+  // P-14: 同 isolate 内串行化 KV 读-改-写，消掉并发回传丢更新（跨 isolate 残余限制见 ip-feedback.js）
+  return withKvWriteLock(async () => {
+    const existing = await env.SUB_KV.get(FEEDBACK_KEY);
+    let list = [];
+    if (existing) {
+      try { list = JSON.parse(existing); } catch { list = []; }
+    }
+    if (!Array.isArray(list)) list = [];
+    list.unshift({ ...entry, ip: undefined });
+    await env.SUB_KV.put(FEEDBACK_KEY, JSON.stringify(list.slice(0, KV_MAX_ENTRIES), null, 2));
+    return "kv";
+  });
+}
+
+let kvWriteChain = Promise.resolve();
+function withKvWriteLock(task) {
+  const run = kvWriteChain.then(task, task);
+  kvWriteChain = run.catch(() => {});
+  return run;
 }
 
 export async function loadFeedback(env, { days, limit, now = Date.now() } = {}) {
@@ -150,7 +160,23 @@ export async function loadFeedback(env, { days, limit, now = Date.now() } = {}) 
       speedMbps: row.speed_mbps,
       clientHash: row.client_hash || null,
     }));
-    return { entries, storage: "d1" };
+    // P-14: 合并旧 KV 存量（换绑 D1 后不再读 KV 等于历史丢失），四元组去重后按时间倒序截断
+    try {
+      const existing = await env.SUB_KV?.get?.(FEEDBACK_KEY);
+      const legacy = existing ? JSON.parse(existing) : [];
+      if (Array.isArray(legacy)) {
+        const seen = new Set(entries.map((e) => `${e.at}|${e.colo}|${e.speedMbps}|${e.clientHash || ""}`));
+        for (const item of legacy) {
+          if (typeof item?.at !== "string" || item.at < since) continue;
+          const key = `${item.at}|${item.colo}|${item.speedMbps}|${item.clientHash || ""}`;
+          if (!seen.has(key)) entries.push(item);
+        }
+        entries.sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0));
+      }
+    } catch {
+      // 没有 KV（如测试环境只绑 D1）按纯 D1 走
+    }
+    return { entries: entries.slice(0, options.limit), storage: "d1" };
   }
 
   const existing = await env.SUB_KV.get(FEEDBACK_KEY);

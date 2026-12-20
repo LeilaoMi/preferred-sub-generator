@@ -14,7 +14,7 @@
 | 账户 → Workers KV 存储 → 编辑 | 必需 | 创建 / 读写 KV |
 | 账户 → D1 → 编辑 | 可选 | 创建 D1；没有时测速反馈和逐 IP 实测改存 KV |
 
-令牌填到 GitHub 仓库的 Secret `CLOUDFLARE_API_TOKEN`（旧名 `CLOUDFLARE_API_TOKEN_2` 也兼容）。
+令牌填到 GitHub 仓库的 Secret `CLOUDFLARE_API_TOKEN`（旧名 `CLOUDFLARE_API_TOKEN_2` 也兼容，工作流会统一注入为环境变量 `CLOUDFLARE_API_TOKEN`；本地手动执行 `node scripts/...` 时只读这个环境变量名，旧名需自行映射）。
 
 ## 2. 自动创建的资源
 
@@ -42,7 +42,7 @@
 
 注意：
 
-- 改完变量需要重新部署才生效（push 到 `main`，或在 Actions 手动运行 **Deploy to Cloudflare Pages**）。
+- 改完变量需要重新部署才生效（push 到 `main` 后全量测试通过自动部署，或在 Actions 手动运行 **Deploy to Cloudflare Pages**）。
 - 部署使用仓库里的 `wrangler.toml`，它是 Pages 项目配置的唯一来源，绑定（KV、D1）以文件为准。文件里没有 `[vars]`，控制台中的明文变量可能在部署时被清除，加密变量不受影响，因此建议所有变量都以「机密 / Secret」类型添加。例外是 `SUB_PUBLIC`：部署工作流把它从仓库变量 `vars.SUB_PUBLIC` 传给 bootstrap，渲染进运行时 `wrangler.toml` 的 `[vars]`，所以关闭匿名订阅时以仓库变量为准（Pages 仪表盘变量如设置须与仓库变量同值，且只设仪表盘明文变量会被部署清除）。
 - 如果发现部署后管理 token 失效，可以改用 `/setup.html` 把管理 token 的哈希存进 KV，KV 不受重新部署影响。
 

@@ -6,8 +6,8 @@
 
 - [ ] 已 Fork，并在 Actions 页启用工作流。
 - [ ] Secret `CLOUDFLARE_ACCOUNT_ID` 已填。
-- [ ] Secret `CLOUDFLARE_API_TOKEN` 已填（老部署用 `CLOUDFLARE_API_TOKEN_2` 也可以，二者填一个）；权限含 Pages 编辑、Workers KV 存储编辑。
-- [ ] （建议）Secret `GLOBALPING_TOKEN` 已填。
+- [ ] Secret `CLOUDFLARE_API_TOKEN` 已填（老部署用 `CLOUDFLARE_API_TOKEN_2` 也可以，二者填一个，工作流会注入为环境变量 `CLOUDFLARE_API_TOKEN`；本地手动跑脚本需用这个环境变量名）；权限含 Pages 编辑、Workers KV 存储编辑。
+- [ ] Secret `GLOBALPING_TOKEN` 已填（带自定义 Host/path 的 HTTP 实测需要认证；不填时匿名额度低、每轮预算只有 60，填了默认 120）。
 - [ ] （可选）Secret `CLOUDFLARE_NAMESPACE_ID`：只有想沿用某个已有 KV 命名空间时才需要。
 - [ ] （建议）Variables 已填 `CHECK_HOSTS`、`VLESS_HOST`、`SUB_DEFAULT_ISP`；需要指定出口地区时填 `SUB_LANDING`。
 
@@ -38,6 +38,7 @@
 ## 5. 安全
 
 - [ ] 仓库里没有真实 UUID、token 或节点链接。
+- [ ] 已知公开面：`/status` 匿名打码只作用于响应；`config/instance.json` 的节点域名与 `wrangler.toml` 的 KV/D1 id 在公开仓库中可见（id 不是凭据），没有把域名当秘密。
 - [ ] 管理 token `SUB_TOKEN` 只放在请求头里，没有拼进任何 URL 或客户端订阅；客户端只使用只读 token `SUB_READ_TOKEN`。
 - [ ] 没有把 `workers.dev` 域名当节点域名。
 - [ ] 订阅地址只分享给信任的人。

@@ -67,6 +67,6 @@ export function formatEdgeNodeName(node, index) {
   // 没有国内机房时写运营商，不猜地点。
   const isp = ISP_NAMES[String(node.userRegion || "").toUpperCase().replace(/^CN-/, "")] || "";
   const location = formatColo(node.userColo) || (measured !== null ? (isp ? `🇨🇳 ${isp}` : "🇨🇳 国内") : "🌐 未实测");
-  const latency = measured !== null ? ` ${measured}ms 实测` : "";
+  const latency = measured !== null ? ` ${measured}ms ${node.userRttStale ? "快照" : "实测"}` : "";
   return `${v6Prefix}${location}${latency} #${index + 1}`;
 }

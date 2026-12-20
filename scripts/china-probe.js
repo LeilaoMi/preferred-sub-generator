@@ -31,7 +31,9 @@ const API = `${API_BASE}/measurements`;
 // 三网各取 1 个家宽探针，按 ASN 定位（见 lib/globalping.js）
 export const ISP_LOCATIONS = cnLocations();
 const KEEP_MS = 3 * 24 * 3600 * 1000;
-const MAX_ENTRIES = 3000;
+// P-25: 3000 条时每轮新增几百条，三天窗口实际只剩约两天。放宽到 10000 并按时间倒序保留，
+// 保证留下的必是窗口内最新记录（KV 值约 1.5MB，远低于 25MiB 上限）
+export const MAX_CN_PROBE_ENTRIES = 10000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -165,8 +167,11 @@ const RELAY_US_SHARE = 0.4;
 // 选目标：手动置顶 + 上次国内 ok 的（保持新鲜）优先；再给「有 IP 通过的 /24」里没测过的 IP 一份额度；
 // 其余按游标轮转，死网段只留少量探索额度，省下的额度给别的网段，保证整池定期都被测到
 export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts = NON_TLS_PORTS, mode = "ping", now = Date.now() } = {}) {
-  const okBefore = new Set(previousEntries.filter((e) => e.ok).map((e) => e.address));
-  const testedBefore = new Set(previousEntries.map((e) => e.address));
+  // P-21 续修：保鲜/已测状态按 IP+端口记——443 测过不能让同 IP 的 8443 被当成「测过」跳过它的份额；
+  // 无端口旧记录按默认 443 归桶。网段死活统计（subnetStats）仍按网段，是调度启发式不是成绩。
+  const targetKey = (node) => `${node.address}|${Number(node.port) || 443}`;
+  const okBefore = new Set(previousEntries.filter((e) => e.ok).map((e) => targetKey(e)));
+  const testedBefore = new Set(previousEntries.map((e) => targetKey(e)));
   const stats = subnetStats(previousEntries, now);
   const isDead = (address) => {
     const st = stats.get(subnetKey(address));
@@ -175,9 +180,11 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   const isGood = (address) => (stats.get(subnetKey(address))?.ok || 0) > 0;
   const seen = new Set();
   const out = [];
+  // P-21: 目标按 IP+端口去重——同 IP 不同端口是两个要分别测的目标，不能只测其一就把成绩借给另一个
   const push = (node) => {
-    if (out.length >= budget || seen.has(node.address)) return false;
-    seen.add(node.address);
+    const key = targetKey(node);
+    if (out.length >= budget || seen.has(key)) return false;
+    seen.add(key);
     // 反代 IP（待验证池）要多验一层：TCP 通不等于能到 CF，见 createMeasurement
     out.push({ address: node.address, port: Number(node.port) || 443, ...(node.pendingCn ? { relay: true } : {}), ...(mode === "http" && !node.pendingCn ? { https: true } : {}) });
     return true;
@@ -187,16 +194,18 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   const ipOnly = pool.filter((n) => /^[0-9a-fA-F:.]+$/.test(String(n?.address || "")) && !badPorts.has(Number(n?.port) || 443));
   ipOnly.filter((n) => n.source === "edge-manual").forEach(push);
   const keepFresh = Math.floor(budget / 3);
-  ipOnly.filter((n) => okBefore.has(n.address)).slice(0, keepFresh).forEach(push);
+  ipOnly.filter((n) => okBefore.has(targetKey(n))).slice(0, keepFresh).forEach(push);
+  // P-24: 固定份额给「没测过的待验证池节点」——美国反代（relay-*）和直进池的 cmliu 等
+  // 都在 CN_PENDING_IPS 里带 pendingCn，只认 relay- 前缀会让后者永远轮不到固定份额
   const relayCap = out.length + Math.floor(budget * RELAY_US_SHARE);
   for (const node of ipOnly) {
     if (out.length >= relayCap) break;
-    if (node.pendingCn && String(node.source || "").startsWith("relay-") && !testedBefore.has(node.address) && !isDead(node.address)) push(node);
+    if (node.pendingCn && !testedBefore.has(targetKey(node)) && !isDead(node.address)) push(node);
   }
   const goodCap = out.length + Math.floor(budget * GOOD_SUBNET_SHARE);
   for (const node of ipOnly) {
     if (out.length >= goodCap) break;
-    if (isGood(node.address) && !testedBefore.has(node.address)) push(node);
+    if (isGood(node.address) && !testedBefore.has(targetKey(node))) push(node);
   }
   const start = ipOnly.length ? cursor % ipOnly.length : 0;
   const rotated = [...ipOnly.slice(start), ...ipOnly.slice(0, start)];
@@ -207,7 +216,7 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
   for (let i = 0; i < rotated.length; i++) {
     if (out.length >= budget) break;
     const node = rotated[i];
-    if (isDead(node.address) && !seen.has(node.address)) {
+    if (isDead(node.address) && !seen.has(targetKey(node))) {
       if (deadLeft <= 0) continue;
       if (push(node)) { deadLeft -= 1; lastPicked = i; }
       continue;
@@ -220,7 +229,10 @@ export function pickTargets(pool, previousEntries, cursor, budget, { skipPorts =
 
 export function mergeEntries(previous, fresh, now = Date.now()) {
   const since = new Date(now - KEEP_MS).toISOString();
-  return [...fresh, ...previous].filter((e) => typeof e?.at === "string" && e.at >= since).slice(0, MAX_ENTRIES);
+  return [...fresh, ...previous]
+    .filter((e) => typeof e?.at === "string" && e.at >= since)
+    .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0))
+    .slice(0, MAX_CN_PROBE_ENTRIES);
 }
 
 // 社区实测池：从别人公开的 /cn-verified 拉国内已验证 IP。
@@ -239,7 +251,16 @@ export async function fetchCommunityPool(url, { fetchImpl = fetch, timeoutMs = 1
       .filter((item) => /^[0-9.]+$/.test(String(item?.address || "")) && Number.isFinite(Number(item?.rtt)))
       .slice(0, 50)
       .map((item) => ({ address: item.address, port: Number(item.port) || 443, rtt: Number(item.rtt), colo: String(item.colo || "").slice(0, 4), successRate: item.successRate ?? null }));
-    return { updatedAt: data.updatedAt || null, source: url, all: clean(data.all), CT: clean(data.CT), CU: clean(data.CU), CM: clean(data.CM) };
+    // P-08: 每份名单的时间戳端到端保留——存进 CN_COMMUNITY 后 snapshotList 才能按名单年龄过期，
+    // 发布方只给 updatedAt 时名单没有可信生成时间，按过期处理（null），不拿整体时间续期
+    const stamp = (value) => (Number.isFinite(Date.parse(value || "")) ? value : null);
+    return {
+      updatedAt: data.updatedAt || null, source: url,
+      all: clean(data.all), allAt: stamp(data.allAt),
+      CT: clean(data.CT), CTAt: stamp(data.CTAt),
+      CU: clean(data.CU), CUAt: stamp(data.CUAt),
+      CM: clean(data.CM), CMAt: stamp(data.CMAt),
+    };
   } catch {
     return null;
   }

@@ -108,7 +108,7 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   if (env.GITHUB_ENV) {
     await fs.appendFile(env.GITHUB_ENV, `CLOUDFLARE_NAMESPACE_ID=${kv.id}\nPAGES_PROJECT=${project}\n`);
   }
-  console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
+  console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.assumed ? "沿用仓库写死的 D1 id（未在当前账号核实，请确认属于你的账号）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
   return { kv, d1, pages, project, vars, salt };
 }
 

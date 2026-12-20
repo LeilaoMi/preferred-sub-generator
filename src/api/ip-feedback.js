@@ -122,10 +122,21 @@ export async function saveIpFeedback(env, entries) {
     return "d1";
   }
 
-  const list = await readKvEntries(env);
-  list.unshift(...entries);
-  await env.SUB_KV.put(FEEDBACK_KEY, JSON.stringify(list.slice(0, KV_MAX_ENTRIES)));
-  return "kv";
+  // P-14: KV 读-改-写在单个 isolate 内串行化，避免并发回传互相覆盖丢更新。
+  // 跨 isolate 仍无锁（KV 无 CAS），这里只消掉同 isolate 内的竞态，文档写明残余限制。
+  return withKvWriteLock(async () => {
+    const list = await readKvEntries(env);
+    list.unshift(...entries);
+    await env.SUB_KV.put(FEEDBACK_KEY, JSON.stringify(list.slice(0, KV_MAX_ENTRIES)));
+    return "kv";
+  });
+}
+
+let kvWriteChain = Promise.resolve();
+function withKvWriteLock(task) {
+  const run = kvWriteChain.then(task, task);
+  kvWriteChain = run.catch(() => {});
+  return run;
 }
 
 async function readKvEntries(env) {
@@ -157,6 +168,18 @@ export async function loadIpEntries(env, { days, now = Date.now() } = {}) {
       clientHash: row.client_hash || null,
       ok: hasOk && row.ok !== null && row.ok !== undefined ? Boolean(row.ok) : undefined,
     }));
+    // P-14: 绑 D1 后旧 KV 里的存量反馈不再被读到、等于丢历史。合并进来（按四元组去重），
+    // 直到 KV 存量自然过期；新写入仍只进 D1，KV 不会再长新数据。
+    try {
+      const legacy = (await readKvEntries(env)).filter((item) => typeof item?.at === "string" && item.at >= since);
+      const seen = new Set(entries.map((e) => `${e.at}|${e.address}|${e.port}|${e.rtt}|${e.clientHash || ""}`));
+      for (const item of legacy) {
+        const key = `${item.at}|${item.address}|${item.port}|${item.rtt}|${item.clientHash || ""}`;
+        if (!seen.has(key)) entries.push(item);
+      }
+    } catch {
+      // 没有 KV（如测试环境只绑 D1）按纯 D1 走
+    }
     return { entries, storage: "d1" };
   }
 
@@ -232,6 +255,34 @@ export function isFarColo(colo) {
   return Boolean(code) && !NEAR_COLOS.has(code);
 }
 
+// P-21: 实测成绩按「IP+端口」隔离——组合测在 8443 测到的结果不能记到同 IP 的 443 上，
+// 反之亦然。有合法端口的记录进 address|port 桶（score 带 address/port）；无端口的旧记录
+// 进裸 address 桶，只在没有精确端口成绩时作为遗留兜底被 scoreForNode 取用，
+// 不同端口的成绩之间永不混算。
+export function validPort(value) {
+  const port = Number(value);
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
+export function ipScoreKey(address, port) {
+  const valid = validPort(port);
+  return valid == null ? String(address || "") : `${address}|${valid}`;
+}
+
+export function scoreForIpPort(scores, address, port) {
+  if (!scores || typeof scores.get !== "function") return undefined;
+  const valid = validPort(port);
+  if (valid != null) {
+    const exact = scores.get(`${address}|${valid}`);
+    if (exact) return exact;
+  }
+  return scores.get(String(address || ""));
+}
+
+export function scoreForNode(scores, node) {
+  return scoreForIpPort(scores, node?.address, node?.port);
+}
+
 export function summarizeIpScores(entries, options = {}) {
   const byAddress = new Map();
 
@@ -246,10 +297,12 @@ export function summarizeIpScores(entries, options = {}) {
     // rtt<=0 的"成功"是坏数据（旧 D1 表没有 ok 列时，失败记录曾以 rtt=0 写入），不能排到最前
     if (!failed && rtt <= 0) continue;
 
-    let bucket = byAddress.get(address);
+    const port = validPort(item?.port);
+    const key = ipScoreKey(address, port);
+    let bucket = byAddress.get(key);
     if (!bucket) {
-      bucket = { rtt: 0, rttWeight: 0, speed: 0, speedSamples: 0, samples: 0, failed: 0, wOk: 0, wFail: 0, colo: "", coloAt: "", region: "", latest: "" };
-      byAddress.set(address, bucket);
+      bucket = { address, port, rtt: 0, rttWeight: 0, speed: 0, speedSamples: 0, samples: 0, failed: 0, wOk: 0, wFail: 0, colo: "", coloAt: "", region: "", latest: "" };
+      byAddress.set(key, bucket);
     }
     const weight = entryWeight(item, options);
     const at = String(item?.at || "");
@@ -284,9 +337,11 @@ export function summarizeIpScores(entries, options = {}) {
   }
 
   const scores = new Map();
-  for (const [address, bucket] of byAddress) {
+  for (const [, bucket] of byAddress) {
     const total = bucket.wOk + bucket.wFail;
     const score = {
+      address: bucket.address,
+      port: bucket.port,
       rtt: bucket.rttWeight > 0 ? Math.round((bucket.rtt / bucket.rttWeight) * 100) / 100 : null,
       speed: bucket.speedSamples > 0 ? bucket.speed / bucket.speedSamples : null,
       colo: bucket.colo || undefined,
@@ -303,7 +358,7 @@ export function summarizeIpScores(entries, options = {}) {
       score.ageHours = Math.round((Math.max(0, options.now - latestTs) / 3600000) * 10) / 10;
     }
     score.rank = stableRank(score);
-    scores.set(address, score);
+    scores.set(ipScoreKey(bucket.address, bucket.port), score);
   }
   return scores;
 }
