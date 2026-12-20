@@ -1,0 +1,319 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { resetRateLimit } from "../src/security/rate-limit.js";
+import { KV_ADMIN_TOKEN_KEY } from "../src/security/auth.js";
+import { handleSpeedtestFeedbackPost } from "../src/api/speedtest-feedback.js";
+import { handleAdminSetupPost } from "../src/api/admin-setup.js";
+import { KV_HASH_SALT_KEY, insertFeedback } from "../src/api/speedtest-db.js";
+import { handleSub } from "../src/api/sub.js";
+import { PUBLIC_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
+import { installFakeCaches, listFakeKv } from "./helpers/fakes.js";
+
+// PR2 all 单回归（Issue #7）：P-12 D1 原子计数、P-33 盐只读不铸、P-09 缓存键白名单、
+// P-11 插入守卫额度账、Pickle M40-05。全部用假 KV / 假 D1，不碰生产接口。
+
+function createMapKv(seed = {}) {
+  const data = new Map(Object.entries(seed));
+  return {
+    _data: data,
+    puts: 0,
+    async get(key) { return data.has(key) ? data.get(key) : null; },
+    async put(key, value) { this.puts += 1; data.set(key, value); },
+    async delete(key) { data.delete(key); },
+    async list(options) { return listFakeKv(data, options); },
+  };
+}
+
+let ipSeq = 0;
+function uniqueIp(base = "198.51.170") {
+  ipSeq += 1;
+  return `${base}.${ipSeq}`;
+}
+
+function setupPost(code, ip) {
+  return new Request("https://example.com/api/admin-setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": ip || uniqueIp() },
+    body: JSON.stringify({ token: "this-is-a-long-test-token", setupCode: code }),
+  });
+}
+
+const CODE = "correct-setup-code-9";
+
+// 假 D1（setup_failures 档）：每条语句执行瞬间原子生效、语句间可任意交错，
+// 与真实 D1/SQLite 单语句原子性一致；两个模块实例共用同一份 rows 模拟两个 isolate。
+function createSetupD1({ throwOnRead = false } = {}) {
+  const rows = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind: (...args) => ({
+          async run() {
+            if (sql.startsWith("INSERT INTO setup_failures")) {
+              rows.push({ at: args[0] });
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.startsWith("DELETE FROM setup_failures WHERE at <")) {
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                if (rows[i].at < args[0]) rows.splice(i, 1);
+              }
+              return { success: true, meta: { changes: 1 } };
+            }
+            throw new Error(`Unexpected bound run: ${sql}`);
+          },
+          async all() {
+            if (sql.startsWith("SELECT at FROM setup_failures")) {
+              if (throwOnRead) throw new Error("d1 read boom");
+              const [since, limit] = args;
+              const results = rows
+                .filter((r) => r.at > since)
+                .sort((a, b) => b.at - a.at)
+                .slice(0, limit)
+                .map((r) => ({ at: r.at }));
+              return { results };
+            }
+            throw new Error(`Unexpected all: ${sql}`);
+          },
+        }),
+        async run() {
+          if (sql.startsWith("CREATE ")) return { success: true };
+          if (sql === "DELETE FROM setup_failures") {
+            rows.length = 0;
+            return { success: true, meta: { changes: 1 } };
+          }
+          throw new Error(`Unexpected unbound run: ${sql}`);
+        },
+      };
+    },
+  };
+  return { SPEED_DB: db, _rows: rows };
+}
+
+test("P-12 all: D1-mode wrong codes lock atomically across isolates (four 403 max, then 429)", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-seq-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-seq-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const mods = [isoA, isoB];
+  const statuses = [];
+  for (let i = 0; i < 6; i += 1) {
+    const res = await mods[i % 2].handleAdminSetupPost(setupPost("wrong-code"), env);
+    statuses.push(res.status);
+  }
+  assert.deepEqual(statuses, [403, 403, 403, 403, 429, 429], "the 5th wrong code locks immediately, cross-isolate");
+  assert.equal(fake._rows.length, 5, "one appended row per pre-lock failure, none lost to overwrite");
+  const locked = await isoA.handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(locked.status, 429, "correct code is refused while D1 lock holds");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+});
+
+test("P-12 all: concurrent cross-isolate wrong codes never exceed the threshold before locking", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-conc-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-conc-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const mods = [isoA, isoB];
+  const results = await Promise.all(
+    Array.from({ length: 6 }, (_, i) => mods[i % 2].handleAdminSetupPost(setupPost("wrong-code"), env)),
+  );
+  const statuses = results.map((r) => r.status);
+  assert.ok(statuses.filter((s) => s === 403).length <= 4, `at most four 403 before the lock, got ${statuses.join(",")}`);
+  assert.ok(statuses.includes(429), `lock engages within the batch, got ${statuses.join(",")}`);
+  assert.ok(fake._rows.length >= 5, "appended rows are never lost");
+  const locked = await isoB.handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(locked.status, 429);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+});
+
+test("P-12 all: broken D1 fails closed with 503 (no silent KV fallback, no token)", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1({ throwOnRead: true });
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const res = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(res.status, 503);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+});
+
+
+test("P-12 all: D1 success path clears failure rows before writing the token", async () => {
+  resetRateLimit();
+  const iso = await import("../src/api/admin-setup.js?all=d1-ok");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  assert.equal((await iso.handleAdminSetupPost(setupPost("wrong-1"), env)).status, 403);
+  assert.equal((await iso.handleAdminSetupPost(setupPost("wrong-2"), env)).status, 403);
+  assert.equal(fake._rows.length, 2);
+  const ok = await iso.handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(ok.status, 200);
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
+  assert.equal(fake._rows.length, 0, "failure rows cleared on success");
+});
+
+test("M40-05: speedtest handler returns 503 when the D1 INSERT throws after salt resolution (no fake d1 success)", async () => {
+  resetRateLimit();
+  let insertAttempts = 0;
+  const db = {
+    prepare(sql) {
+      return {
+        bind: () => ({
+          async run() {
+            if (sql.startsWith("INSERT INTO speed_feedback")) {
+              insertAttempts += 1;
+              throw new Error("d1 insert boom");
+            }
+            throw new Error(`Unexpected bound run: ${sql}`);
+          },
+          async all() { return { results: [] }; },
+        }),
+        async run() {
+          if (sql.startsWith("CREATE ")) return { success: true };
+          throw new Error(`Unexpected unbound run: ${sql}`);
+        },
+      };
+    },
+  };
+  // IP_HASH_SALT 在场保证盐解析先过、请求真正走到 insertFeedback 的 catch（Pickle M40-05 原假绿点：
+  // 此前用例 env 缺盐缺 KV，在盐解析处就 503、从未触达插入失败分支）。
+  const env = { SPEED_DB: db, IP_HASH_SALT: "test-salt-0123456789abcdef" };
+  const res = await handleSpeedtestFeedbackPost(new Request("https://example.com/api/speedtest-feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": "203.0.113.240" },
+    body: JSON.stringify({ speedMbps: 10, colo: "SIN" }),
+  }), env);
+  assert.equal(res.status, 503);
+  const parsed = await res.json();
+  assert.equal(parsed.ok, false);
+  assert.notEqual(parsed.storage, "d1", "a failed insert must never claim storage=d1");
+  assert.equal(insertAttempts, 1, "the insert was actually attempted exactly once");
+});
+
+test("P-09 all: public cache key whitelists handler-read params; junk params cannot mint new cache entries", () => {
+  const key = (url) => publicCacheKey(new Request(url)).url;
+  assert.equal(key("https://example.com/sub?n=2&junk=aaa"), key("https://example.com/sub?n=2&junk=bbb"));
+  assert.equal(key("https://example.com/sub?n=2&junk=aaa"), key("https://example.com/sub?n=2"));
+  assert.notEqual(key("https://example.com/sub?n=2"), key("https://example.com/sub?n=3"), "whitelisted params still separate keys");
+  assert.notEqual(
+    key("https://example.com/best?version=20260603T000000Z"),
+    key("https://example.com/best"),
+    "version is whitelisted because /best reads it",
+  );
+  assert.equal(key("https://example.com/sub?n=2&t=secret-a"), key("https://example.com/sub?n=2&token=secret-b"));
+  assert.ok(PUBLIC_CACHE_PARAMS.includes("version"));
+  assert.ok(!PUBLIC_CACHE_PARAMS.includes("junk"));
+});
+
+test("P-09 all: junk-param variants of /sub hit the same edge cache entry", async () => {
+  resetRateLimit();
+  const fake = installFakeCaches();
+  try {
+    const kv = createMapKv({
+      BEST_IPS: JSON.stringify([{ address: "1.1.1.1", port: 443, colo: "SIN", name: "seed-node" }]),
+    });
+    const env = { SUB_KV: kv };
+    const req = (junk) => new Request(`https://example.com/sub?n=1&junk=${junk}&uuid=22222222-2222-4222-8222-222222222222&host=a.example.org&sni=a.example.org&path=%2F`, {
+      headers: { "cf-connecting-ip": "203.0.113.241", "user-agent": "curl/8.0" },
+    });
+    const first = await handleSub(req("aaa"), env);
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    assert.equal(fake.store.size, 1);
+    kv._data.set("BEST_IPS", JSON.stringify([]));
+    const second = await handleSub(req("bbb"), env);
+    assert.equal(second.status, 200, "a different junk value must still hit the cache");
+    assert.equal(await second.text(), firstBody);
+    assert.equal(fake.store.size, 1, "no extra cache entry was minted");
+  } finally {
+    fake.restore();
+  }
+});
+
+test("P-33 all: two isolates reject without a provisioned salt and share the seeded one, never minting", async () => {
+  const isoA = await import("../src/api/speedtest-db.js?all=salt-a");
+  const isoB = await import("../src/api/speedtest-db.js?all=salt-b");
+  const kv = createMapKv();
+  const env = { SUB_KV: kv };
+  await assert.rejects(() => isoA.resolveHashSalt(env), /hash salt unavailable/);
+  await assert.rejects(() => isoB.resolveHashSalt(env), /hash salt unavailable/);
+  assert.equal(kv._data.has(KV_HASH_SALT_KEY), false);
+  const seeded = "provisioned-salt-0123456789";
+  kv._data.set(KV_HASH_SALT_KEY, seeded);
+  assert.equal(await isoA.resolveHashSalt(env), seeded);
+  assert.equal(await isoB.resolveHashSalt(env), seeded);
+  assert.equal(kv.puts, 0, "runtime never writes a salt");
+});
+
+// 估计守卫假 D1：守卫按 MAX(id)-MIN(id)+1 估计行数求值（args[6] 为上限，与真实 SQL 同形），
+// 批量修剪按 id 升序删最旧前缀——与 insertFeedback 的两条语句逐字对应。
+function createEstimateD1(seedRows) {
+  const rows = [...seedRows].sort((a, b) => a.id - b.id);
+  let seq = rows.reduce((max, r) => Math.max(max, r.id), 0);
+  let maxObserved = rows.length;
+  const observe = () => { maxObserved = Math.max(maxObserved, rows.length); };
+  const db = {
+    prepare(sql) {
+      return {
+        bind: (...args) => ({
+          async run() {
+            if (sql.startsWith("INSERT INTO speed_feedback")) {
+              const estimate = rows.length ? rows[rows.length - 1].id - rows[0].id + 1 : 0;
+              if (estimate >= args[6]) return { success: true, meta: { changes: 0 } };
+              rows.push({ id: ++seq, created_at: args[0], colo: args[1], ip_country: args[2], isp: args[3], speed_mbps: args[4], client_hash: args[5] });
+              observe();
+              return { success: true, meta: { changes: 1 } };
+            }
+            throw new Error(`Unexpected bound run: ${sql}`);
+          },
+          async all() { return { results: [] }; },
+        }),
+        async run() {
+          if (sql.startsWith("CREATE ")) return { success: true };
+          if (sql.includes("ORDER BY id ASC LIMIT")) {
+            const batch = Number(/LIMIT\s+(\d+)/.exec(sql)[1]);
+            rows.splice(0, Math.min(batch, rows.length));
+            observe();
+            return { success: true, meta: { changes: 1 } };
+          }
+          throw new Error(`Unexpected unbound run: ${sql}`);
+        },
+      };
+    },
+  };
+  return { SPEED_DB: db, _rows: rows, _maxObserved: () => maxObserved };
+}
+
+function seedIds(count, offset = 0) {
+  return Array.from({ length: count }, (_, i) => ({
+    id: offset + i + 1, created_at: "2026-12-19T00:00:00.000Z", colo: "SIN", ip_country: "SG", isp: "", speed_mbps: 10, client_hash: "y",
+  }));
+}
+
+const ENTRY = { at: "2026-12-20T00:00:00.000Z", colo: "NEW", ipCountry: "SG", isp: "", speedMbps: 5, clientHash: "z" };
+
+test("P-11 all: estimate-guarded insert at capacity batch-prunes 500 and lands at 4501 rows", async () => {
+  const env = createEstimateD1(seedIds(5000));
+  assert.equal(await insertFeedback(env, ENTRY), "d1");
+  assert.equal(env._rows.length, 4501);
+  assert.equal(env._rows.some((r) => r.colo === "NEW"), true);
+});
+
+test("P-11 all: a legacy id gap overcounts safely and still lands within the retry budget", async () => {
+  // 4991 行但 id 跨到 6000：估计 6000 ≥ 上限，每轮删 500 行前缀，3 轮后估计 4501 落地。
+  const env = createEstimateD1([...seedIds(4990), { id: 6000, created_at: "2026-12-19T00:00:00.000Z", colo: "SIN", ip_country: "SG", isp: "", speed_mbps: 10, client_hash: "y" }]);
+  assert.equal(await insertFeedback(env, ENTRY), "d1");
+  assert.equal(env._rows.length, 3492, "4991 seeded - 1500 pruned across retries + 1 inserted");
+  assert.ok(env._rows.length <= 5000);
+});
+
+test("P-11 all: concurrent estimate-guarded inserts never exceed the cap", async () => {
+  const env = createEstimateD1(seedIds(5000));
+  const results = await Promise.all(Array.from({ length: 8 }, () => insertFeedback(env, ENTRY)));
+  assert.deepEqual(results, Array(8).fill("d1"));
+  assert.ok(env._rows.length <= 5000);
+  assert.ok(env._maxObserved() <= 5000, `never exceeded the cap (observed max ${env._maxObserved()})`);
+});

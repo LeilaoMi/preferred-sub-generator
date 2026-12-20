@@ -75,7 +75,15 @@ function createFakeD1(seedRows = []) {
         async run() {
           calls.push({ sql, args: [] });
           if (sql.startsWith("CREATE ")) return { success: true };
-          if (sql.startsWith("DELETE FROM speed_feedback")) { applyCap(); return { success: true }; }
+          if (sql.startsWith("DELETE FROM speed_feedback")) {
+            if (sql.includes("ORDER BY id ASC LIMIT")) {
+              const batch = Number(/LIMIT\s+(\d+)/.exec(sql)[1]);
+              rows.splice(0, Math.min(batch, rows.length));
+            } else {
+              applyCap();
+            }
+            return { success: true };
+          }
           throw new Error(`Unexpected unbound run: ${sql}`);
         },
       };
@@ -122,7 +130,7 @@ test("P-12: wrong setup codes lock the setup window in KV (cross-isolate), corre
   assert.equal(kv._data.has("SETUP_ATTEMPTS"), false);
 });
 
-test("P-11: D1 insert prunes rows older than the retention window and caps total rows", async () => {
+test("P-11 all: D1 insert at capacity batch-prunes the oldest 500-row prefix and lands under the cap", async () => {
   const seed = [{ id: 1, created_at: "2025-01-01T00:00:00.000Z", colo: "OLD", ip_country: "", isp: "", speed_mbps: 1, client_hash: "x" }];
   for (let i = 0; i < 5002; i += 1) {
     seed.push({ id: 100 + i, created_at: "2026-12-19T00:00:00.000Z", colo: "SIN", ip_country: "SG", isp: "", speed_mbps: 10, client_hash: "y" });
@@ -132,16 +140,25 @@ test("P-11: D1 insert prunes rows older than the retention window and caps total
     at: "2026-12-20T00:00:00.000Z", colo: "SIN", ipCountry: "SG", isp: "", speedMbps: 42, clientHash: "z",
   });
   assert.equal(storage, "d1");
-  assert.equal(env._rows.some((r) => r.colo === "OLD"), false, "rows older than 90 days are deleted");
-  assert.equal(env._rows.length, 5000, "table is capped at 5000 rows");
-  const cutoffCall = env._calls.find((c) => c.sql.startsWith("DELETE FROM speed_feedback WHERE created_at <"));
-  assert.equal(cutoffCall.args[0], "2026-09-21T00:00:00.000Z");
+  assert.equal(env._rows.some((r) => r.colo === "OLD"), false, "the oldest row is in the pruned prefix");
+  assert.ok(env._rows.length <= 5000, "table never exceeds the cap");
+  assert.equal(env._rows.length, 4504, "5003 seeded - 500 pruned + 1 inserted");
 });
 
-test("P-11: pruneSpeedFeedback is a no-op error-wise on an empty table shape", async () => {
-  const env = createFakeD1([]);
+test("P-11: pruneSpeedFeedback (manual helper) deletes rows older than 90 days and caps rows", async () => {
+  const seed = [{ id: 1, created_at: "2025-01-01T00:00:00.000Z", colo: "OLD", ip_country: "", isp: "", speed_mbps: 1, client_hash: "x" }];
+  for (let i = 0; i < 5002; i += 1) {
+    seed.push({ id: 100 + i, created_at: "2026-12-19T00:00:00.000Z", colo: "SIN", ip_country: "SG", isp: "", speed_mbps: 10, client_hash: "y" });
+  }
+  const env = createFakeD1(seed);
   await pruneSpeedFeedback(env.SPEED_DB, "2026-12-20T00:00:00.000Z");
-  assert.equal(env._rows.length, 0);
+  assert.equal(env._rows.some((r) => r.colo === "OLD"), false, "rows older than 90 days are deleted");
+  assert.equal(env._rows.length, 5000, "manual prune caps total rows at 5000");
+  const cutoffCall = env._calls.find((c) => c.sql.startsWith("DELETE FROM speed_feedback WHERE created_at <"));
+  assert.equal(cutoffCall.args[0], "2026-09-21T00:00:00.000Z");
+  const empty = createFakeD1([]);
+  await pruneSpeedFeedback(empty.SPEED_DB, "2026-12-20T00:00:00.000Z");
+  assert.equal(empty._rows.length, 0);
 });
 
 function speedPost(ip, token) {
@@ -154,7 +171,7 @@ function speedPost(ip, token) {
 
 test("P-11: anonymous D1 speedtest writes get the strict 3/min limit, admin writes do not", async () => {
   resetRateLimit();
-  const env = { ...createFakeD1([]), SUB_KV: createMapKv() };
+  const env = { ...createFakeD1([]), SUB_KV: createMapKv(), IP_HASH_SALT: "test-salt-0123456789abcdef" };
   const ip = "203.0.113.44";
   for (let i = 0; i < 3; i += 1) {
     assert.equal((await handleSpeedtestFeedbackPost(speedPost(ip), env)).status, 200);
@@ -170,21 +187,23 @@ test("P-11: anonymous D1 speedtest writes get the strict 3/min limit, admin writ
   assert.equal(adminEnv._rows.length, 4);
 });
 
-test("P-33: resolveHashSalt prefers configured salt, otherwise generates and persists one in KV", async () => {
+test("P-33 all: resolveHashSalt prefers configured salt; KV path reads the provisioned shared salt and never mints", async () => {
   resetHashSaltCache();
   assert.equal(await resolveHashSalt({ IP_HASH_SALT: "configured-salt" }), "configured-salt");
   assert.equal(await resolveHashSalt({ SUB_TOKEN: "token-salt" }), "token-salt");
 
   resetHashSaltCache();
   const kv = createMapKv();
-  const generated = await resolveHashSalt({ SUB_KV: kv });
-  assert.equal(typeof generated, "string");
-  assert.ok(generated.length >= 16);
-  assert.equal(kv._data.get(KV_HASH_SALT_KEY), generated);
-  // 本地缓存命中同一把盐；清缓存后从 KV 读回同一把
-  assert.equal(await resolveHashSalt({ SUB_KV: kv }), generated);
+  // KV 无预置盐：拒绝且不缓存、不回写——运行时绝不自铸盐
+  await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
+  await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
+  assert.equal(kv._data.has(KV_HASH_SALT_KEY), false, "runtime never writes a salt");
+  // bootstrap 预置后：读到同一把；本地缓存命中同一把；清缓存后从 KV 读回同一把
+  kv._data.set(KV_HASH_SALT_KEY, "provisioned-salt-0123456789");
+  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
+  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
   resetHashSaltCache();
-  assert.equal(await resolveHashSalt({ SUB_KV: kv }), generated);
+  assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
   resetHashSaltCache();
 });
 

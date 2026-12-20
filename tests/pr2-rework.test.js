@@ -39,17 +39,19 @@ function createMapKv(seed = {}, hooks = {}) {
   };
 }
 
-function createPruneFailD1() {
-  const rows = [];
-  let seq = 0;
+function createPruneFailD1(seedRows = [], { insertThrows = false } = {}) {
+  const rows = [...seedRows];
+  let seq = rows.reduce((max, r) => Math.max(max, r.id || 0), 0);
   const db = {
     prepare(sql) {
       return {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO speed_feedback")) {
+              if (insertThrows) throw new Error("d1 insert boom");
+              if (rows.length >= 5000) return { success: true, meta: { changes: 0 } };
               rows.push({ id: ++seq, created_at: args[0], colo: args[1] });
-              return { success: true };
+              return { success: true, meta: { changes: 1 } };
             }
             if (sql.startsWith("DELETE FROM speed_feedback")) throw new Error("d1 delete boom");
             throw new Error(`Unexpected bound run: ${sql}`);
@@ -67,17 +69,19 @@ function createPruneFailD1() {
   return { SPEED_DB: db, _rows: rows };
 }
 
-test("P-11 rework: D1 prune failure aborts the insert and surfaces instead of reporting storage=d1", async () => {
-  const env = createPruneFailD1();
+test("P-11 all: batch-prune DELETE failure at capacity aborts the insert and surfaces instead of reporting storage=d1", async () => {
+  const seed = Array.from({ length: 5000 }, (_, i) => ({ id: i + 1, created_at: "2026-12-19T00:00:00.000Z", colo: "SIN" }));
+  const env = createPruneFailD1(seed);
   await assert.rejects(insertFeedback(env, {
     at: "2026-12-20T00:00:00.000Z", colo: "SIN", ipCountry: "SG", isp: "", speedMbps: 42, clientHash: "z",
   }), /d1 delete boom/);
-  assert.equal(env._rows.length, 0, "nothing is inserted when prune fails");
+  assert.equal(env._rows.length, 5000, "nothing is inserted when the batch prune fails");
 });
 
-test("P-11 rework: handler returns 503 (not fake d1 success) when D1 prune fails", async () => {
+test("P-11/M40-05: handler returns 503 (not fake d1 success) when the D1 insert throws after salt resolution", async () => {
   resetRateLimit();
-  const env = createPruneFailD1();
+  // 带 IP_HASH_SALT 保证盐解析先过、真正走到 insertFeedback 的 catch（Pickle M40-05 原假绿点）
+  const env = { ...createPruneFailD1([], { insertThrows: true }), IP_HASH_SALT: "test-salt-0123456789abcdef" };
   const res = await handleSpeedtestFeedbackPost(new Request("https://example.com/api/speedtest-feedback", {
     method: "POST",
     headers: { "Content-Type": "application/json", "cf-connecting-ip": "203.0.113.71" },
@@ -198,15 +202,15 @@ test("P-09 rework: edgetunnel bypass now counts in the anonymous read bucket eve
   assert.equal(lastStatus, 429);
 });
 
-test("P-33 rework: concurrent cold starts resolve to one shared salt persisted in KV", async () => {
+test("P-33 all: concurrent cold starts share the provisioned KV salt (runtime reads, never mints)", async () => {
   resetHashSaltCache();
   try {
-    const kv = createMapKv({}, { getDelayMs: 10 });
+    const provisioned = "provisioned-salt-0123456789";
+    const kv = createMapKv({ [KV_HASH_SALT_KEY]: provisioned }, { getDelayMs: 10 });
     const env = { SUB_KV: kv };
     const salts = await Promise.all([resolveHashSalt(env), resolveHashSalt(env), resolveHashSalt(env)]);
-    assert.equal(new Set(salts).size, 1);
-    assert.ok(salts[0].length >= 16);
-    assert.equal(kv._data.get(KV_HASH_SALT_KEY), salts[0]);
+    assert.deepEqual(salts, [provisioned, provisioned, provisioned]);
+    assert.equal(kv._data.get(KV_HASH_SALT_KEY), provisioned, "KV salt value is untouched");
   } finally {
     resetHashSaltCache();
   }
@@ -225,11 +229,14 @@ test("P-33 rework3: KV failure with no established salt rejects instead of cachi
   }
 });
 
-test("P-33 rework: /ip-feedback uses the unified salted hash path even without env salt/token", async () => {
+test("P-33 all: /ip-feedback uses the provisioned KV salt even without env salt/token", async () => {
   resetHashSaltCache();
   resetRateLimit();
   try {
-    const kv = createMapKv({ [KV_ADMIN_TOKEN_KEY]: await sha256Hex("kv-admin-token-xyz") });
+    const kv = createMapKv({
+      [KV_ADMIN_TOKEN_KEY]: await sha256Hex("kv-admin-token-xyz"),
+      [KV_HASH_SALT_KEY]: "provisioned-salt-0123456789",
+    });
     const env = { SUB_KV: kv };
     const res = await handleIpFeedbackPost(new Request("https://example.com/api/ip-feedback", {
       method: "POST",
@@ -242,7 +249,7 @@ test("P-33 rework: /ip-feedback uses the unified salted hash path even without e
     }), env);
     assert.equal(res.status, 200);
     const storedSalt = kv._data.get(KV_HASH_SALT_KEY);
-    assert.ok(typeof storedSalt === "string" && storedSalt.length >= 16, "a salt is generated and persisted");
+    assert.equal(storedSalt, "provisioned-salt-0123456789", "the provisioned KV salt is used as-is");
     const entries = JSON.parse(kv._data.get("IP_FEEDBACK"));
     assert.equal(entries[0].clientHash, await hashClientIp("203.0.113.210", storedSalt));
     assert.notEqual(entries[0].clientHash, await hashClientIp("203.0.113.210", ""));

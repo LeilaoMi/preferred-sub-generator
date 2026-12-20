@@ -60,9 +60,14 @@ function createAtomicGuardD1(seedRows) {
         async run() {
           if (sql.startsWith("CREATE ")) return { success: true };
           if (sql.startsWith("DELETE FROM speed_feedback")) {
-            const match = /LIMIT\s+(\d+)/.exec(sql);
-            const cap = match ? Number(match[1]) : 5000;
-            if (rows.length > cap) rows.splice(0, rows.length - cap);
+            if (sql.includes("ORDER BY id ASC LIMIT")) {
+              const batch = Number(/LIMIT\s+(\d+)/.exec(sql)[1]);
+              rows.splice(0, Math.min(batch, rows.length));
+            } else {
+              const match = /LIMIT\s+(\d+)/.exec(sql);
+              const cap = match ? Number(match[1]) : 5000;
+              if (rows.length > cap) rows.splice(0, rows.length - cap);
+            }
             observe();
             return { success: true, meta: { changes: 1 } };
           }
@@ -85,15 +90,15 @@ test("P-11 rework2: concurrent inserts at capacity never exceed 5000 rows (guard
   const entry = (colo) => ({ at: "2026-12-20T00:00:00.000Z", colo, ipCountry: "SG", isp: "", speedMbps: 5, clientHash: "z" });
   const results = await Promise.all(Array.from({ length: 10 }, (_, i) => insertFeedback(env, entry(`C${i}`))));
   assert.deepEqual(results, Array(10).fill("d1"));
-  assert.equal(env._rows.length, 5000, "table stays at the 5000-row cap under concurrency");
+  assert.ok(env._rows.length <= 5000, "table stays at or under the 5000-row cap under concurrency");
   assert.ok(env._maxObserved() <= 5000, `row count never exceeded the cap (observed max ${env._maxObserved()})`);
 });
 
-test("P-11 rework2: sequential insert at capacity prunes oldest and lands exactly at the cap", async () => {
+test("P-11 all: sequential insert at capacity batch-prunes 500 oldest rows and lands under the cap", async () => {
   const env = createAtomicGuardD1(seedRows(5000));
   const storage = await insertFeedback(env, { at: "2026-12-20T00:00:00.000Z", colo: "NEW", ipCountry: "SG", isp: "", speedMbps: 5, clientHash: "z" });
   assert.equal(storage, "d1");
-  assert.equal(env._rows.length, 5000);
+  assert.equal(env._rows.length, 4501, "5000 seeded - 500 batch-pruned + 1 inserted");
   assert.equal(env._rows.some((r) => r.colo === "NEW"), true);
 });
 

@@ -1,6 +1,7 @@
 import { KV_ADMIN_TOKEN_KEY, sha256Hex } from "../security/auth.js";
 import { checkRateLimit } from "../security/rate-limit.js";
 import { jsonResponse } from "../utils/response.js";
+import { ensureD1Schema } from "./speedtest-db.js";
 
 const MIN_TOKEN_LENGTH = 12;
 const MAX_TOKEN_LENGTH = 128;
@@ -23,15 +24,16 @@ function setupCodeOk(env, candidate) {
   return diff === 0;
 }
 
-// P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。设置窗口期再加一层 KV 持久锁：
-// 15 分钟窗口内错 5 次锁 15 分钟。KV 没有 CAS/原子自增，单键计数器跨 isolate 并发读-改-写会互相覆盖丢计数，
-// 所以计数采取双轨：单键状态（快路径）+ 追加式尝试日志（每次错误写一条独立键、永不回写覆盖，覆盖丢的计数
-// 由日志列表补齐）。判定锁定取两者最大值（另含单键 failures 达上限的信号）；任何状态损坏/缺字段/语义不可能、
-// KV 读写/列表失败都按 503 拒绝，不按零状态放行。同 isolate 内的临界区另用串行锁包住，失败写后
-// 还会复查一次并把日志推导的锁回写单键。残余：KV 最终一致（列表/读取可延迟约 60 秒），跨 isolate
-// 同时在途的请求在任何写入可见前无法被原子拦住，超额量至多为在途并发数；顺序到达的请求一旦写入
-// 可见即锁定。设置码建议 16 位以上随机串兜底。
-// 锁自动过期，不会把部署者永久锁死；设置成功时先清日志并确认状态可写，再落 token。
+// P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。15 分钟窗口内错 5 次锁 15 分钟，
+// 计数后端两档：绑了 SPEED_DB（D1）时用 setup_failures 追加行计数——每条错误尝试是一个独立行、
+// 单条 INSERT 语义原子，跨 isolate 并发写入不会互相覆盖丢计数，第 5 行落库后锁定成立（硬保证）；
+// 没绑 D1 时回退 KV 双轨：单键状态（快路径）+ 追加式尝试日志（每条独立键），判定取单键状态、
+// failures 信号与日志条数的最大值；同 isolate 临界区用串行锁，失败写后复查并把日志推导的锁回写单键。
+// 残余只存在于 KV 回退档：KV 读取/列表最终一致可延迟约 60 秒，且对顺序请求同样成立——每个传播
+// 窗口内、每个还没看到写入的接入点可各自再吃约 5 次，总上界约 5 × 可达接入点数（每传播窗口一轮），
+// 与在途并发数无关（按 KV 最终一致官方口径推算，未在真实多 PoP 实测）。状态损坏/缺字段/语义不可能、
+// 任一后端读写失败都按 503 拒绝，不按零状态放行。设置码建议 16 位以上随机串（部署清单必勾），
+// ≥8 位只是代码下限。锁自动过期，不会把部署者永久锁死；设置成功时先清计数再落 token。
 export const SETUP_ATTEMPTS_KEY = "SETUP_ATTEMPTS";
 const SETUP_MAX_FAILURES = 5;
 const SETUP_WINDOW_MS = 15 * 60 * 1000;
@@ -191,6 +193,82 @@ async function clearSetupAttempts(env) {
   }
 }
 
+// ---- P-12 all 单：D1 原子计数档（绑 SPEED_DB 时优先）----
+// setup_failures 只追加不覆盖：INSERT 是单语句，两个 isolate 同时写各落一行，计数永不因覆盖丢失。
+// 锁定判定＝窗口内最近 5 行里最老一行的时间 + 锁时长（第 5 次错误的时刻起锁）。
+const SETUP_D1_SCHEMA = [
+  "CREATE TABLE IF NOT EXISTS setup_failures (at INTEGER NOT NULL)",
+  "CREATE INDEX IF NOT EXISTS idx_setup_failures_at ON setup_failures (at)",
+];
+const setupD1Ensured = new WeakSet();
+
+async function d1SetupBlockedUntil(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  let rows;
+  try {
+    rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at > ? ORDER BY at DESC LIMIT ?")
+      .bind(now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).all();
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+  const times = (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v));
+  if (times.length < SETUP_MAX_FAILURES) return 0;
+  return Math.min(...times) + SETUP_LOCK_MS;
+}
+
+async function d1RecordSetupFailure(env, now) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  try {
+    await env.SPEED_DB.prepare("INSERT INTO setup_failures(at) VALUES(?)").bind(now).run();
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+  // 顺手清窗口+锁时长之外的旧行（走 at 索引，只删过期行）；清理失败不影响安全性，仅留痕。
+  try {
+    await env.SPEED_DB.prepare("DELETE FROM setup_failures WHERE at < ?").bind(now - SETUP_WINDOW_MS - SETUP_LOCK_MS).run();
+  } catch (error) {
+    console.warn(`setup failures cleanup failed: ${error?.message || error}`);
+  }
+  return d1SetupBlockedUntil(env, now);
+}
+
+async function d1ClearSetupAttempts(env) {
+  await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
+  try {
+    await env.SPEED_DB.prepare("DELETE FROM setup_failures").run();
+  } catch (error) {
+    throw setupAttemptsUnavailable(error);
+  }
+}
+
+async function kvSetupBlockedUntil(env, now) {
+  const attempts = await readSetupAttempts(env);
+  const logTimes = await listSetupAttemptTimes(env);
+  return effectiveSetupBlockedUntil(attempts, logTimes, now);
+}
+
+async function kvRecordSetupFailure(env, now) {
+  const attempts = await readSetupAttempts(env);
+  await recordSetupFailure(env, now, attempts);
+  // 写后复查：本次写入落地后其他尝试可能已让日志条数或计数达到上限，复查到锁直接回 429
+  // （第 5 次错误使锁成立时本响应即为 429），并把日志推导的锁回写单键，让读不到最新日志列表、
+  // 但读得到单键的 isolate 也能看到锁定。
+  const afterState = await readSetupAttempts(env);
+  const afterLogTimes = await listSetupAttemptTimes(env);
+  const afterBlockedUntil = effectiveSetupBlockedUntil(afterState, afterLogTimes, now);
+  if (afterBlockedUntil > now && afterState) {
+    const inWindowLogs = afterLogTimes.filter((at) => at > now - SETUP_WINDOW_MS).length;
+    if (afterState.blockedUntil < afterBlockedUntil || afterState.failures < inWindowLogs) {
+      await writeSetupAttempts(env, {
+        failures: Math.max(afterState.failures, inWindowLogs),
+        windowStart: afterState.windowStart,
+        blockedUntil: afterBlockedUntil,
+      });
+    }
+  }
+  return afterBlockedUntil;
+}
+
 export async function handleAdminSetupGet(request, env) {
   try {
     const locked = await setupLocked(env);
@@ -236,32 +314,15 @@ export async function handleAdminSetupPost(request, env) {
       if (await setupLocked(env)) {
         return jsonResponse({ error: "管理 token 已设置，无需重复设置" }, 403);
       }
-      const attempts = await readSetupAttempts(env);
-      const logTimes = await listSetupAttemptTimes(env);
-      const blockedUntil = effectiveSetupBlockedUntil(attempts, logTimes, now);
+      const useD1Attempts = Boolean(env.SPEED_DB?.prepare);
+      const blockedUntil = useD1Attempts ? await d1SetupBlockedUntil(env, now) : await kvSetupBlockedUntil(env, now);
       if (blockedUntil > now) {
         const retryAfter = Math.ceil((blockedUntil - now) / 1000);
         return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
       }
       if (!setupCodeOk(env, body && body.setupCode)) {
-        await recordSetupFailure(env, now, attempts);
-        // 写后复查：并发/跨 isolate 时，本次写入落地后其他尝试可能已让日志条数或计数达到上限，
-        // 复查到锁直接回 429（第 5 次错误使锁成立时本响应即为 429），并把日志推导出的锁定回写
-        // 单键，让读不到最新日志列表、但读得到单键的 isolate 也能看到锁定。
-        const afterState = await readSetupAttempts(env);
-        const afterLogTimes = await listSetupAttemptTimes(env);
-        const afterBlockedUntil = effectiveSetupBlockedUntil(afterState, afterLogTimes, now);
+        const afterBlockedUntil = useD1Attempts ? await d1RecordSetupFailure(env, now) : await kvRecordSetupFailure(env, now);
         if (afterBlockedUntil > now) {
-          if (afterState) {
-            const inWindowLogs = afterLogTimes.filter((at) => at > now - SETUP_WINDOW_MS).length;
-            if (afterState.blockedUntil < afterBlockedUntil || afterState.failures < inWindowLogs) {
-              await writeSetupAttempts(env, {
-                failures: Math.max(afterState.failures, inWindowLogs),
-                windowStart: afterState.windowStart,
-                blockedUntil: afterBlockedUntil,
-              });
-            }
-          }
           const retryAfter = Math.ceil((afterBlockedUntil - now) / 1000);
           return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
         }
@@ -276,10 +337,14 @@ export async function handleAdminSetupPost(request, env) {
       }
       // 故障即拒绝：成功路径也先清尝试日志、确认尝试状态可写，任一步失败就 503 且不落 token
       // （日志先于 token 清理，失败时尝试状态原样保留，重试即可，不会出现正确码被误记为新一轮计数）。
-      await clearSetupAttemptLog(env);
-      await writeSetupAttempts(env, { failures: 0, windowStart: now, blockedUntil: 0 });
+      if (useD1Attempts) {
+        await d1ClearSetupAttempts(env);
+      } else {
+        await clearSetupAttemptLog(env);
+        await writeSetupAttempts(env, { failures: 0, windowStart: now, blockedUntil: 0 });
+      }
       await env.SUB_KV.put(KV_ADMIN_TOKEN_KEY, await sha256Hex(token));
-      await clearSetupAttempts(env);
+      if (!useD1Attempts) await clearSetupAttempts(env);
       return jsonResponse({ ok: true });
     });
   } catch (error) {

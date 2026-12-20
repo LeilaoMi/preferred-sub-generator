@@ -7,6 +7,7 @@ import { clampOptions, hashClientIp, insertFeedback, loadFeedback, summarizeFeed
 function createKvEnv() {
   const data = new Map();
   return {
+    IP_HASH_SALT: "test-salt-0123456789abcdef",
     SUB_KV: {
       async get(key) { return data.get(key) ?? null; },
       async put(key, value) { data.set(key, value); },
@@ -74,7 +75,8 @@ function createD1Env() {
   return {
     SPEED_DB: db,
     _rows: rows,
-    // P-33 三轮：无环境盐时盐经 KV 协调建立，D1-only env 也需带 KV 否则回 503
+    // P-33 all 单：无环境盐时读 KV 预置共享盐且从不自铸；本 env 直接给 IP_HASH_SALT
+    IP_HASH_SALT: "test-salt-0123456789abcdef",
     SUB_KV: {
       async get(key) { return kvData.get(key) ?? null; },
       async put(key, value) { kvData.set(key, value); },

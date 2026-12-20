@@ -67,12 +67,18 @@ export function unauthorizedResponse() {
 // 下面三个小工具只给「公开模式（auth.public）」响应使用：带有效 token 的响应不进缓存；
 // 缓存键用剔除凭据参数（t/token）后的查询参数（按参数名稳定排序，重复参数顺序保留）+ 调用方附加项（推断格式、cf colo 等），
 // 避免不同格式/不同机房请求共享同一份正文。Vary: User-Agent 再给任何一层共享缓存兜底。
-export function publicCacheKey(request, { stripParams = ["t", "token"], extras = {} } = {}) {
+// 公开缓存键的参数白名单：只保留处理器真正读取、会影响输出的参数
+//（/sub 的 n/type/net/mode/colo/rank/isp/ip6/wrap，/best 的 n/rank/colo/version，/versions 的 n）。
+// 名单外参数一律不进键：攻击者加 ?junk=随机值 变参绕过缓存增删缓存条目、放大 KV/D1 读的路径就此堵死（Hark C）。
+// 代价是新增查询参数时必须同步扩名单，否则不同取值会共用缓存——超名单的参数被忽略前请先 grep 处理器的 searchParams 读取面。
+export const PUBLIC_CACHE_PARAMS = ["n", "type", "net", "mode", "colo", "rank", "isp", "ip6", "wrap", "version"];
+
+export function publicCacheKey(request, { stripParams = ["t", "token"], extras = {}, keepParams = PUBLIC_CACHE_PARAMS } = {}) {
   const url = new URL(request.url);
   // 只按参数名稳定排序，重复参数的相对顺序原样保留：处理器用 searchParams.get() 取第一个值，
   // ?n=1&n=2 与 ?n=2&n=1 语义不同，绝不能排序到同一个缓存键（复审 P-09）；不同名参数调序仍归一。
   const entries = [...url.searchParams.entries()]
-    .filter(([name]) => !stripParams.includes(name))
+    .filter(([name]) => !stripParams.includes(name) && keepParams.includes(name))
     .map(([name, value], index) => ({ name, value, index }))
     .sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : a.index - b.index))
     .map(({ name, value }) => [name, value]);

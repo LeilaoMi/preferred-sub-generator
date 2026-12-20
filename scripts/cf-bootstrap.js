@@ -58,6 +58,30 @@ export async function ensurePagesProject({ account, token, project, fetchImpl })
   return { created: true };
 }
 
+// P-33 all 单：共享哈希盐在部署时由 bootstrap 生成并回读确认后写入 KV，运行时只读不铸。
+// KV 值接口走原始文本 body（cf() 的 JSON 序列化不适用）。
+export async function ensureHashSalt({ account, token, kvId, fetchImpl = fetch }) {
+  const url = `${API}/accounts/${account}/storage/kv/namespaces/${kvId}/values/${encodeURIComponent("SPEEDTEST_CLIENT_HASH_SALT")}`;
+  const headers = { Authorization: `Bearer ${token}` };
+  const read = async () => {
+    const res = await fetchImpl(url, { headers });
+    if (res.status === 404) return "";
+    if (!res.ok && res.status !== 404) throw new Error(`读 KV 哈希盐失败 ${res.status}`);
+    return (await res.text()).trim();
+  };
+  const existing = await read();
+  if (existing.length >= 16) return { provisioned: true, created: false };
+  const generated = crypto.randomUUID();
+  const put = await fetchImpl(url, { method: "PUT", headers: { ...headers, "Content-Type": "text/plain" }, body: generated });
+  if (!put.ok) throw new Error(`写 KV 哈希盐失败 ${put.status}`);
+  // 回读确认（KV 传播后应读到刚写入的值）；读不到时明确标记未确认，调用方告警——
+  // 运行时 feedback 会在无共享盐时拒绝（503），不会拿未确认的盐落库。
+  for (let i = 0; i < 3; i += 1) {
+    if ((await read()) === generated) return { provisioned: true, created: true, confirmed: true };
+  }
+  return { provisioned: false, created: true, confirmed: false };
+}
+
 export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03", vars = {} }) {
   let text = `name = "${project}"\npages_build_output_dir = "public"\ncompatibility_date = "${compatibilityDate}"\n\n[[kv_namespaces]]\nbinding = "SUB_KV"\nid = "${kvId}"\n`;
   if (d1Id) text += `\n[[d1_databases]]\nbinding = "SPEED_DB"\ndatabase_name = "${d1Name}"\ndatabase_id = "${d1Id}"\n`;
@@ -82,6 +106,16 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   const committed = await fs.readFile(wranglerPath, "utf8").catch(() => "");
 
   const kv = await ensureKv({ account, token, title: env.KV_TITLE || DEFAULTS.kvTitle, presetId: env.CLOUDFLARE_NAMESPACE_ID, fetchImpl });
+  // 哈希盐预置（失败不挡部署，但会告警：无共享盐时测速/IP 反馈回 503，直到配 IP_HASH_SALT 或下次部署补齐）
+  let salt = { provisioned: false };
+  try {
+    salt = await ensureHashSalt({ account, token, kvId: kv.id, fetchImpl });
+  } catch (error) {
+    console.warn(`KV 哈希盐预置失败：${error.message}（无共享盐时反馈接口将拒绝请求，请人工用 wrangler kv put 写入 SPEEDTEST_CLIENT_HASH_SALT 或配置 IP_HASH_SALT）`);
+  }
+  if (salt.created && !salt.confirmed) {
+    console.warn("KV 哈希盐已写入但回读未确认（KV 传播中）：运行时无盐感知时将拒绝反馈，请稍后核查该键是否已生效");
+  }
   // 只有原作者账号里才有仓库里写死的 D1 id；复刻者账号查不到会自动新建
   const d1 = await ensureD1({ account, token, name: DEFAULTS.d1Name, fallbackId: env.CLOUDFLARE_NAMESPACE_ID ? readCommitted(committed, "database_id") : "", fetchImpl });
   const pages = env.BOOTSTRAP_PAGES === "1" ? await ensurePagesProject({ account, token, project, fetchImpl }) : { created: false };
@@ -98,7 +132,7 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
     await fs.appendFile(env.GITHUB_ENV, `CLOUDFLARE_NAMESPACE_ID=${kv.id}\nPAGES_PROJECT=${project}\n`);
   }
   console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
-  return { kv, d1, pages, project, vars };
+  return { kv, d1, pages, project, vars, salt };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

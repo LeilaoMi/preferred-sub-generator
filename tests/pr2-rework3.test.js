@@ -132,25 +132,19 @@ test("P-33 rework3: missing KV binding rejects salt resolution instead of mintin
   }
 });
 
-test("P-33 rework3: KV put failure rejects and caches nothing, later success generates normally", async () => {
+test("P-33 all: KV without a provisioned salt rejects twice and caches nothing; seeded salt resolves", async () => {
   resetHashSaltCache();
-  const flags = { putThrows: true };
   const data = new Map();
   const kv = {
     async get(key) { return data.get(key) ?? null; },
-    async put(key, value) {
-      if (flags.putThrows) throw new Error("kv put boom");
-      data.set(key, value);
-    },
+    async put(key, value) { data.set(key, value); },
   };
   try {
     await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
     await assert.rejects(() => resolveHashSalt({ SUB_KV: kv }), /hash salt unavailable/);
-    assert.equal(data.has(KV_HASH_SALT_KEY), false);
-    flags.putThrows = false;
-    const generated = await resolveHashSalt({ SUB_KV: kv });
-    assert.ok(generated.length >= 16);
-    assert.equal(data.get(KV_HASH_SALT_KEY), generated);
+    assert.equal(data.has(KV_HASH_SALT_KEY), false, "runtime never mints or writes a salt");
+    data.set(KV_HASH_SALT_KEY, "provisioned-salt-0123456789");
+    assert.equal(await resolveHashSalt({ SUB_KV: kv }), "provisioned-salt-0123456789");
   } finally {
     resetHashSaltCache();
   }

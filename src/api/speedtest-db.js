@@ -43,7 +43,8 @@ export function clampOptions({ days, limit } = {}) {
 
 // 加盐：IPv4 只有 43 亿个，不加盐的 SHA-256 前缀可以穷举反查出访客 IP。
 // 盐取 IP_HASH_SALT，没配就用已有的 SUB_TOKEN（部署者私有、别人拿不到）；
-// 两者都没有时由 resolveHashSalt 生成一把随机盐存进 KV（P-33），不再裸奔。
+// 两者都没有时只能用 bootstrap 预置进 KV 的共享盐（部署脚本生成并回读确认后写入），
+// 运行时绝不自铸随机盐——未确认与其它 isolate 同一把盐就落库，哈希不可比（P-33 all 单）。
 export function hashSalt(env = {}) {
   return String(env?.IP_HASH_SALT || env?.SUB_TOKEN || "");
 }
@@ -62,12 +63,6 @@ export function resetHashSaltCache() {
   saltResolvePromise = null;
 }
 
-function randomHashSalt() {
-  if (typeof crypto?.randomUUID === "function") return crypto.randomUUID();
-  if (typeof crypto?.getRandomValues !== "function") return "";
-  return Array.from(crypto.getRandomValues(new Uint8Array(16)), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-
 function isUsableSalt(value) {
   return typeof value === "string" && value.length >= 16;
 }
@@ -83,7 +78,7 @@ async function resolveSaltViaKv(env, now) {
   const kv = env?.SUB_KV;
   // 无 KV 绑定时无法与其它 isolate 协调出同一把盐：宁可拒绝本次反馈（调用方回 503），也不生成
   // 只在本 isolate 成立的随机盐长期缓存——那样与别处存下的哈希不可比。
-  if (!kv || typeof kv.get !== "function" || typeof kv.put !== "function") throw hashSaltUnavailable();
+  if (!kv || typeof kv.get !== "function") throw hashSaltUnavailable();
   let stored;
   try {
     stored = await kv.get(KV_HASH_SALT_KEY);
@@ -98,32 +93,15 @@ async function resolveSaltViaKv(env, now) {
     isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
     return stored;
   }
-  const generated = randomHashSalt();
-  if (!generated) throw hashSaltUnavailable();
-  try {
-    await kv.put(KV_HASH_SALT_KEY, generated);
-  } catch (error) {
-    throw hashSaltUnavailable(error);
-  }
-  isolateSalt = generated;
-  isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
-  try {
-    // 写后回读一次：并发冷启动下若 KV 里已是另一把盐，以 KV 为准收敛。
-    const storedAgain = await kv.get(KV_HASH_SALT_KEY);
-    if (isUsableSalt(storedAgain)) {
-      isolateSalt = storedAgain;
-      isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
-      return storedAgain;
-    }
-  } catch {
-    // 回读失败保留刚写入的盐，TTL 到期后回读收敛
-  }
-  return generated;
+  // KV 里没有共享盐（未预置或不可用）：拒绝本次请求，绝不在本 isolate 自铸随机盐。
+  // 自铸盐哪怕写后回读「确认」过，另一 isolate 在回读后写入的盐仍会把它变成过期值——
+  // 两把盐各自落库的哈希不可比。共享盐的产生收归部署时 bootstrap（生成→写入→回读确认）。
+  throw hashSaltUnavailable();
 }
 
-// P-33 三轮复审：未配 IP_HASH_SALT/SUB_TOKEN 时的盐只能靠 KV 协调——写入后回读收敛 + 短 TTL 回读，
-// 把各 isolate 分歧压到冷启动传播窗口内；KV 缺失/读写失败且无缓存盐时拒绝建立本地分歧盐（调用方回 503）。
-// 残余：冷启动传播窗口（约 KV 最终一致时延）内不同 isolate 仍可能短时用不同盐；要完全消除请配置 IP_HASH_SALT。
+// P-33 all 单：盐只有两个来源——环境变量（IP_HASH_SALT/SUB_TOKEN）或 KV 里 bootstrap 预置的共享盐。
+// 运行时只读不铸：KV 缺盐/读失败（无缓存）一律拒绝（调用方回 503、不落库），分歧从源头消除；
+// 短 TTL 只是省回读次数，缓存值永远来自 KV 读到的那一把。未预置盐的部署请先跑 bootstrap 或直接配 IP_HASH_SALT。
 export async function resolveHashSalt(env = {}, now = Date.now()) {
   const configured = hashSalt(env);
   if (configured) return configured;
@@ -136,6 +114,8 @@ export async function resolveHashSalt(env = {}, now = Date.now()) {
   return saltResolvePromise;
 }
 
+// 手动维护/测试用：按年龄 + 行数上限修剪（NOT IN 子查询在满表时约读全表，只适合低频手动调用）。
+// insertFeedback 热路径不再每次写后调用它（额度放大账见 insertFeedback）。
 export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString(), maxRows = SPEED_FEEDBACK_MAX_ROWS) {
   const cap = Number.isInteger(maxRows) && maxRows > 0 ? maxRows : SPEED_FEEDBACK_MAX_ROWS;
   const nowMs = Date.parse(nowIso);
@@ -156,22 +136,25 @@ export function isD1(env) {
   return Boolean(env?.SPEED_DB);
 }
 
+export const SPEED_FEEDBACK_PRUNE_BATCH = 500;
+
 export async function insertFeedback(env, entry) {
   if (isD1(env)) {
     await ensureD1Schema(env.SPEED_DB);
-    // P-11 二轮复审：prune 与 INSERT 是两条非事务语句，并发请求可能同时 prune 到上限减一后各插入一行，突破上限。
-    // 改为单语句原子守卫：INSERT ... SELECT ... WHERE (SELECT COUNT(*) ...) < 上限，单条语句在 D1/SQLite 中
-    // 原子执行，两个并发插入的效果等价于串行，先到者落行、后到者必然看到已满而 changes=0。prune 只负责腾位；
-    // 若被守卫挡下（刚被并发插入占满），重新 prune 腾位再试，每次重试多腾一行（并发写者越多、空位越多，
-    // 数轮内必有空位），最多 8 次，仍失败向上抛错由调用方回 503。
-    // 清理失败同样向上抛、本次不落库，不再吞异常报假成功。
+    // P-11 all 单（额度账）：旧守卫每写 COUNT(*) 全表（覆盖索引约 5000 行读）+ NOT IN 全表修剪（约 1 万行读），
+    // 满表时单次匿名写约 1.5 万行读，约 330 次/天打满 D1 免费读额度。改用 MAX(id)-MIN(id)+1 估计行数：
+    // id 自增、删除只删最旧 id 前缀，估计值恒等于真实行数；MAX/MIN 走主键索引端点只读个位数行。
+    // 守卫仍在单条 INSERT...SELECT 内原子判定，并发插入等价串行、不会超上限；只有被守卫挡下
+    // （表满）才批量删除最旧 500 行腾位后重试，修剪成本摊薄到约每写 1 行扫描。仍失败向上抛错回 503。
     for (let attempt = 0; attempt < 8; attempt += 1) {
-      await pruneSpeedFeedback(env.SPEED_DB, entry.at, SPEED_FEEDBACK_MAX_ROWS - 1 - attempt);
       const result = await env.SPEED_DB
-        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE (SELECT COUNT(*) FROM speed_feedback) < ?")
+        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT MAX(id) - MIN(id) + 1 FROM speed_feedback), 0) < ?")
         .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null, SPEED_FEEDBACK_MAX_ROWS)
         .run();
       if (result?.meta?.changes !== 0) return "d1";
+      await env.SPEED_DB
+        .prepare(`DELETE FROM speed_feedback WHERE id IN (SELECT id FROM speed_feedback ORDER BY id ASC LIMIT ${SPEED_FEEDBACK_PRUNE_BATCH})`)
+        .run();
     }
     throw new Error("speed feedback storage is at capacity");
   }
