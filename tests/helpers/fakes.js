@@ -1,6 +1,6 @@
 // 共用测试 fake：Map 型 KV 的 list() 与全局 caches 替身，避免每个测试文件复制一份实现。
 export function listFakeKv(data, { prefix = "", limit = 1000, cursor } = {}) {
-  const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort();
+  const names = [...data.keys()].filter((k) => k.startsWith(prefix)).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   const start = cursor ? Number(cursor) : 0;
   const slice = names.slice(start, start + limit);
   const next = start + slice.length;
