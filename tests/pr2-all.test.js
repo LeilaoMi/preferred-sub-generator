@@ -9,7 +9,7 @@ import { insertFeedback, resolveHashSalt } from "../src/api/speedtest-db.js";
 import { handleSub } from "../src/api/sub.js";
 import { handleVersions } from "../src/api/versions.js";
 import { PUBLIC_CACHE_PARAMS, SUB_CACHE_PARAMS, publicCacheKey } from "../src/utils/response.js";
-import { createSetupD1, installFakeCaches, createMapKv, createUniqueIp, breakMarkerInserts, breakClaimStateReads, breakConditionalClear, breakValuesInserts, breakKvDelete, breakKvPut, countKvPuts } from "./helpers/fakes.js";
+import { createSetupD1, installFakeCaches, createMapKv, createUniqueIp, breakMarkerInserts, breakIssuedMarkerRevert, breakClaimStateReads, breakConditionalClear, breakValuesInserts, breakKvDelete, breakKvPut, countKvPuts } from "./helpers/fakes.js";
 
 // PR2 all 单回归（Issue #7）：P-12 D1 原子计数、P-33 盐只读不铸、P-09 缓存键白名单、
 // P-11 插入守卫额度账、Pickle M40-05。全部用假 KV / 假 D1，不碰生产接口。
@@ -27,6 +27,23 @@ function setupPost(code, ip) {
 }
 
 const CODE = "correct-setup-code-9";
+
+// Cue 2109 已发行标记编码：行 at < -ISSUED_BASE 即已发行标记，内嵌数值为发行时刻。
+const ISSUED_BASE = 4000000000000;
+const issuedCount = (fake) => fake._rows.filter((r) => r.at < -ISSUED_BASE).length;
+function expireIssuedMarkers(fake) {
+  // marginal ageing: issued 61 minutes ago, just past the 60-minute recovery grace.
+  // (Ageing to epoch would survive any grace-stretching mutant and could not kill it.)
+  const issuedAt = Date.now() - 61 * 60 * 1000;
+  for (const row of fake._rows) if (row.at < -ISSUED_BASE) row.at = -(ISSUED_BASE + issuedAt);
+}
+function expireClaimRows(fake) {
+  // Cue geometry: paused past the 15-minute claim TTL but inside the 30-minute prune
+  // window, so the claim row still exists (ageing to -1/epoch would be pruned away
+  // before the paused request resumes and the TTL gate could never be exercised).
+  const claimAt = Date.now() - 16 * 60 * 1000;
+  for (const row of fake._rows) if (row.at < 0 && row.at > -ISSUED_BASE) row.at = -claimAt;
+}
 
 test("P-12 all: D1-mode wrong codes lock atomically across isolates (four 403 max, then 429)", async () => {
   resetRateLimit();
@@ -92,8 +109,8 @@ test("P-12 all: D1 success path writes the token, then clears failure rows", asy
   assert.equal(ok.status, 200);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "failure rows cleared on success");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim row converted, not left in flight");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "one permanent issued marker remains (Cue 2030)");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim row converted, not left in flight");
+  assert.equal(issuedCount(fake), 1, "one permanent issued marker remains (Cue 2030)");
 });
 
 test("M40-05: speedtest handler returns 503 when the D1 INSERT throws after salt resolution (no fake d1 success)", async () => {
@@ -409,7 +426,7 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and the issuan
   const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = origPrepare(sql);
-    if (!sql.includes("SELECT 0 WHERE")) return stmt;
+    if (!sql.includes("setup-issued-marker")) return stmt;
     return {
       run: stmt.run,
       bind: (...args) => {
@@ -442,8 +459,8 @@ test("P-12 r4b: 5th wrong code landing between correct-code claim and the issuan
   assert.equal(correctRes.status, 429, "conditional marker insert must refuse once the lock landed before it");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token is written when the marker refuses (the put is after the marker)");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused marker");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no issued marker leaked when the gate refuses");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released on the refused path");
+  assert.equal(issuedCount(fake), 0, "no issued marker leaked when the gate refuses");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released on the refused path");
 });
 
 test("P-12 cue1946: without a SPEED_DB binding setup fails closed (503) for wrong and correct codes, no KV counting fallback", async () => {
@@ -476,7 +493,7 @@ test("P-12 cue2008: token KV put failure restores failure rows from the pre-clea
   assert.equal(retry.status, 200, "the same correct code recovers once KV is back");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful retry clears the failure rows");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "successful retry leaves the issued marker");
+  assert.equal(issuedCount(fake), 1, "successful retry leaves the issued marker");
   assert.equal(deleteState.attempts, 0, "the success path never deletes the token either");
 });
 
@@ -500,7 +517,7 @@ test("P-12 cue2008/2054: 5th wrong code landing during the token put loses at th
   const res = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(res.status, 200, "the marker insert linearized issuance before the put; a lock forming after it cannot retroactively refuse");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token stands: issuance was decided at the marker insert, before the put");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the issued marker stands");
+  assert.equal(issuedCount(fake), 1, "the issued marker stands");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "post-issuance cleanup refuses at 5 rows (harmless: the marker already blocks re-issuance; rows expire via prune)");
 });
 
@@ -518,9 +535,9 @@ test("P-12 cue2054: post-issuance clear failure does not un-issue the token (200
   assert.equal(res.status, 200, "issuance stands when only the post-issuance cleanup fails");
   assert.equal(deleteState.attempts, 0, "no rollback delete is attempted on any path");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true, "the token was written after the marker confirmed");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the issued marker stands");
+  assert.equal(issuedCount(fake), 1, "the issued marker stands");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "the pre-existing failure row survives for prune (cleanup deferred)");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim row deleted after the put");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim row deleted after the put");
 });
 
 test("P-12 cue2054: refused marker gate stays 429 with no token even when the lock re-read throws", async () => {
@@ -551,7 +568,7 @@ test("P-12 cue2054: refused marker gate stays 429 with no token even when the lo
         },
       };
     }
-    if (sql.includes("SELECT 0 WHERE")) {
+    if (sql.includes("setup-issued-marker")) {
       return {
         run: stmt.run,
         bind: (...args) => {
@@ -577,8 +594,8 @@ test("P-12 cue2054: refused marker gate stays 429 with no token even when the lo
   assert.equal(res.status, 429, "a throwing lock re-read must not turn the refusal into a 503 or a token");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written: the put is after the marker");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the locked window survives");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker leaked on the refused path");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released on the refused path");
+  assert.equal(issuedCount(fake), 0, "no marker leaked on the refused path");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released on the refused path");
 });
 
 test("P-12 cue2030: two concurrent correct-code requests issue at most one token (claim linearization, Cue repro)", async () => {
@@ -627,7 +644,7 @@ test("P-12 cue2030: two concurrent correct-code requests issue at most one token
   const third = await isoB.handleAdminSetupPost(postToken(tokenB), env);
   assert.equal(third.status, 403, "the permanent issued marker blocks re-issuance even when KV reads stale");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(issuedCount(fake), 1);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0);
 });
 
@@ -640,14 +657,14 @@ test("P-12 cue2044/2054: marker INSERT failures retry to a persisted at=0 marker
   const first = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(first.status, 200, "retried marker insert persists, so issuance succeeds exactly once");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the conditional at=0 marker row is persisted");
+  assert.equal(issuedCount(fake), 1, "the conditional at=0 marker row is persisted");
   // 请求收尾：claim 负行已删（若有残留一并推到过期），再模拟 KV 陈旧读 miss → 不得再发。
-  for (const row of fake._rows) if (row.at < 0) row.at = -1;
+  expireClaimRows(fake);
   kv._data.delete(KV_ADMIN_TOKEN_KEY);
   const second = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(second.status, 403, "the persisted marker blocks re-issuance without relying on KV visibility");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the second request wrote no token");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(issuedCount(fake), 1);
 });
 
 test("P-12 cue2044/2054: marker persistence ultimately failing never writes the KV token, returns 503 never 200, and the same code can retry", async () => {
@@ -659,13 +676,13 @@ test("P-12 cue2044/2054: marker persistence ultimately failing never writes the 
   const first = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(first.status, 503, "marker not persisted means never 200");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the token was never written: the put is after the marker");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker leaked into D1");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after the failed marker attempt");
+  assert.equal(issuedCount(fake), 0, "no marker leaked into D1");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released after the failed marker attempt");
   restorePrepare();
   const second = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(second.status, 200, "the same setup code can retry once D1 writes work");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(issuedCount(fake), 1);
 });
 
 test("P-12 cue2054 blocker1: marker ultimate failure + KV delete failure leaves no token to overwrite; after TTL expiry + stale miss + recovery the first-ever issuance succeeds", async () => {
@@ -682,16 +699,16 @@ test("P-12 cue2054 blocker1: marker ultimate failure + KV delete failure leaves 
   assert.equal(putState.attempts, 0, "the KV token was never attempted: the marker gate is before the put");
   assert.equal(deleteState.attempts, 0, "no rollback delete path exists to fail");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token A exists in KV to be overwritten later");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker persisted");
+  assert.equal(issuedCount(fake), 0, "no marker persisted");
   // Cue 复现后半：TTL 到期（残留负行推过期）+ KV stale miss（键本就不存在）+ D1 恢复写入。
-  for (const row of fake._rows) if (row.at < 0) row.at = -1;
+  expireClaimRows(fake);
   kv._data.delete(KV_ADMIN_TOKEN_KEY);
   restorePrepare();
   const second = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(second.status, 200, "the first-ever issuance succeeds after recovery instead of overwriting an undisclosed token");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"), "KV holds the second (first disclosed) token");
   assert.equal(putState.attempts, 1, "exactly one KV put ever happened, for the successful issuance");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(issuedCount(fake), 1);
 });
 
 test("P-12 cue2054 blocker2: marker INSERT commits (changes=1) while at<=0 rereads keep throwing — issuance still succeeds, no permanent brick", async () => {
@@ -705,7 +722,7 @@ test("P-12 cue2054 blocker2: marker INSERT commits (changes=1) while at<=0 rerea
   const first = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(first.status, 200, "changes=1 confirms the marker without rereading; throwing rereads cannot turn success into a brick");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "marker persisted");
+  assert.equal(issuedCount(fake), 1, "marker persisted");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "failure rows cleared after issuance");
   restoreReads();
   const third = await handleAdminSetupPost(setupPost(CODE), env);
@@ -723,14 +740,14 @@ test("P-12 cue2054 blocker2b: marker INSERT applies then throws and rereads keep
   const first = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(first.status, 503, "unknown marker state fails closed");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "KV token was never written (put is after the marker)");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "the possibly-applied marker was reverted, not left as a permanent lock");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released");
+  assert.equal(issuedCount(fake), 0, "the possibly-applied marker was reverted, not left as a permanent lock");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 1, "failure rows untouched (never cleared before the put)");
   restoreMarker();
   restoreReads();
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(retry.status, 200, "the same correct code recovers once reads/writes are healthy");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+  assert.equal(issuedCount(fake), 1);
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
 });
 
@@ -754,8 +771,8 @@ test("P-12 cue2054 blocker3: KV put failure with restore-style INSERTs blocked l
   assert.equal(deleteState.attempts, 0, "no rollback delete exists on this path");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 4, "the 4 failure rows survive intact (never cleared before the put)");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "marker reverted after the put failure");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after the put failure");
+  assert.equal(issuedCount(fake), 0, "marker reverted after the put failure");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released after the put failure");
   valuesState.restore();
   restorePut();
   const fifth = await handleAdminSetupPost(setupPost("wrong-final"), env);
@@ -868,4 +885,186 @@ test("P-09 r5: /versions junk params do not mint cache entries or repeat KV read
   } finally {
     fake.restore();
   }
+});
+
+function holdMarkerInserts(fake, count) {
+  const releases = [];
+  const holds = [];
+  for (let i = 0; i < count; i += 1) holds.push(new Promise((resolve) => { releases[i] = resolve; }));
+  let heldCount = 0;
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.includes("setup-issued-marker")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            const idx = heldCount;
+            if (idx < count) { heldCount += 1; await holds[idx]; }
+            return bound.run();
+          },
+          all: bound.all,
+        };
+      },
+    };
+  };
+  return {
+    release: (i) => releases[i](),
+    held: () => heldCount,
+    restore: () => { fake.SPEED_DB.prepare = origPrepare; },
+  };
+}
+
+async function waitMarkerHeld(hold, n) {
+  for (let i = 0; i < 300 && hold.held() < n; i += 1) await new Promise((r) => setTimeout(r, 1));
+  assert.ok(hold.held() >= n, "the conditional marker insert should be held");
+}
+
+function setupPostToken(token) {
+  return new Request("https://example.com/api/admin-setup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": uniqueIp() },
+    body: JSON.stringify({ token, setupCode: CODE }),
+  });
+}
+
+test("P-12 cue2109 blocker1: request paused at the marker insert, clock advances past claim TTL, B issues first — paused A cannot double-issue", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-2109-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-2109-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  // Faithful clock advance (Cue repro geometry): mock Date.now instead of mutating the
+  // claim row value. A's handler captured now=T0 and its marker binds are frozen at T0;
+  // advancing the clock makes B (now=T0+16m, past the 15m claim TTL, inside the 30m
+  // prune window) the live claimant while A's claim row keeps its original value.
+  const realNow = Date.now;
+  const t0 = realNow();
+  Date.now = () => t0;
+  try {
+    const hold = holdMarkerInserts(fake, 1);
+    const promiseA = isoA.handleAdminSetupPost(setupPostToken("paused-a-token-2109"), env);
+    await waitMarkerHeld(hold, 1);
+    Date.now = () => t0 + 16 * 60 * 1000;
+    const resB = await isoB.handleAdminSetupPost(setupPostToken("winner-b-token-2109"), env);
+    assert.equal(resB.status, 200, "B claims and issues while A is paused past its claim TTL");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("winner-b-token-2109"));
+    hold.release(0);
+    const resA = await promiseA;
+    assert.equal(resA.status, 403, "paused A loses to the already-issued marker instead of double-issuing");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("winner-b-token-2109"), "A never overwrites the winner's token");
+    assert.equal(issuedCount(fake), 1, "exactly one issued marker row exists");
+    hold.restore();
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test("P-12 cue2109 blocker1 variant: both paused at the marker insert — exactly one marker may win, the loser never overwrites", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-2109v-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-2109v-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const realNow = Date.now;
+  const t0 = realNow();
+  Date.now = () => t0;
+  const hold = holdMarkerInserts(fake, 2);
+  let promiseB;
+  try {
+    const promiseA = isoA.handleAdminSetupPost(setupPostToken("paused-a-token-2109"), env);
+    await waitMarkerHeld(hold, 1);
+    Date.now = () => t0 + 16 * 60 * 1000;
+    promiseB = isoB.handleAdminSetupPost(setupPostToken("winner-b-token-2109"), env);
+    await waitMarkerHeld(hold, 2);
+    // Release order decides the single winner; the permanent-exists gate in the
+    // conditional marker insert is what stops the second insert. (A's own claim-TTL
+    // bind is frozen at handler start, so expiry alone cannot pick the loser here.)
+    hold.release(0);
+    const resA = await promiseA;
+    assert.equal(resA.status, 200, "A, released first, is the single winner");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("paused-a-token-2109"));
+    hold.release(1);
+    const resB = await promiseB;
+    assert.equal(resB.status, 403, "B loses at the marker gate: a permanent marker already stands");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("paused-a-token-2109"), "B never overwrites A's token");
+    assert.equal(issuedCount(fake), 1, "exactly one marker row exists");
+  } finally {
+    hold.release(0);
+    hold.release(1);
+    hold.restore();
+    Date.now = realNow;
+  }
+});
+
+test("P-12 cue2109 blocker2a: marker insert applied-then-threw + rereads failing + revert DELETE failing leaves a grace-recoverable marker, not a permanent lock", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const restoreReads = breakClaimStateReads(fake);
+  const restoreMarker = breakMarkerInserts(fake, { applyFirst: true });
+  const restoreRevert = breakIssuedMarkerRevert(fake);
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 503, "unknown marker state fails closed");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "token was never written (put is after the marker)");
+  assert.equal(issuedCount(fake), 1, "the marker remains because its revert DELETE failed");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+  restoreRevert();
+  restoreMarker();
+  restoreReads();
+  const immediate = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(immediate.status, 403, "inside the recovery grace the marker still blocks re-issuance (stale-KV protection)");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  expireIssuedMarkers(fake);
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "past the recovery grace with no KV token, the same code recovers and re-issues");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(issuedCount(fake), 1, "the expired marker was replaced by exactly one fresh marker");
+});
+
+test("P-12 cue2109 blocker2b: KV put ultimate failure + revert DELETE failing leaves a grace-recoverable marker; past grace the same code re-issues", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const restorePut = breakKvPut(kv, KV_ADMIN_TOKEN_KEY);
+  const restoreRevert = breakIssuedMarkerRevert(fake);
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 503, "put failure still fails closed, never 200");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  assert.equal(issuedCount(fake), 1, "the marker remains because its revert DELETE failed after the put failure");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "claim released");
+  restorePut();
+  restoreRevert();
+  const immediate = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(immediate.status, 403, "inside the grace window the leftover marker blocks (KV-stale protection)");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  expireIssuedMarkers(fake);
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "past the grace with no KV token the same code recovers instead of staying locked forever");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(issuedCount(fake), 1);
+});
+
+test("P-12 cue2109 interruption: a marker left by a worker that died before writing the KV token blocks inside the grace and recovers past it", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  // 模拟标记提交后、KV 写入前 worker 中断：场上只有一条新鲜已发行标记，无 claim、无 KV token。
+  fake._rows.push({ at: -(ISSUED_BASE + Date.now()) });
+  const blocked = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(blocked.status, 403, "a fresh issued marker blocks re-issuance even though KV is empty (stale-read protection)");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
+  expireIssuedMarkers(fake);
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "past the grace with no KV token the interrupted issuance recovers");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(issuedCount(fake), 1);
 });

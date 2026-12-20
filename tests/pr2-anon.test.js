@@ -16,6 +16,8 @@ import { edgeCacheKey, handleSub } from "../src/api/sub.js";
 import { bootstrap, renderWrangler } from "../scripts/cf-bootstrap.js";
 import { createSetupD1, createMapKv } from "./helpers/fakes.js";
 
+const ISSUED_BASE = 4000000000000;
+
 function fakeRequest(ip) {
   return { headers: { get: () => ip } };
 }
@@ -114,7 +116,7 @@ test("P-12 cue1946: wrong setup codes lock the setup window in D1 (no KV fallbac
   assert.match(kv._data.get(KV_ADMIN_TOKEN_KEY), /^[0-9a-f]{64}$/);
   const windowStart = Date.now() - 15 * 60 * 1000;
   assert.equal(fake._rows.filter((r) => r.at > windowStart && r.at > 0).length, 0, "in-window failure rows cleared on success");
-  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "the correct-code placeholder row is cleared too");
+  assert.equal(fake._rows.filter((r) => r.at < 0 && r.at > -ISSUED_BASE).length, 0, "the correct-code placeholder row is cleared too");
   assert.equal(kv._data.has("SETUP_ATTEMPTS"), false, "KV counting state is never written");
 });
 

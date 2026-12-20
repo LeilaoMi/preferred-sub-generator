@@ -8,6 +8,9 @@ import { handleSub } from "../src/api/sub.js";
 import { publicCacheKey } from "../src/utils/response.js";
 import { createSetupD1, installFakeCaches, createMapKv } from "./helpers/fakes.js";
 
+const ISSUED_BASE = 4000000000000;
+const issuedCount = (fake) => fake._rows.filter((r) => r.at < -ISSUED_BASE).length;
+
 
 function setupPost(ip, setupCode, token = "this-is-a-long-test-token") {
   return new Request("https://example.com/api/admin-setup", {
@@ -133,7 +136,7 @@ test("P-12 cue1946: KV attempt-log keys neither lock nor grow — failures live 
   assert.equal(ok.status, 200, "five recent KV log keys cannot lock D1-gated setup");
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), true);
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0, "successful setup clears the failure rows");
-  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "successful setup leaves the issued marker (Cue 2030)");
+  assert.equal(issuedCount(fake), 1, "successful setup leaves the issued marker (Cue 2030)");
 });
 
 test("P-09 rework2: cache key preserves duplicate-parameter order but normalizes distinct names", () => {

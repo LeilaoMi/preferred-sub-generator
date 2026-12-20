@@ -72,28 +72,27 @@ export function createSetupD1({ throwOnRead = false } = {}) {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO setup_failures")) {
-              if (sql.includes("NOT EXISTS")) {
-                // Cue 2030 claim：args=[claimAt, windowStart, maxFailures, claimCeiling]；
-                // 失败超限、已有 at=0 已发行标记、或已有未过期在途 claim（at<0 且 at<claimCeiling）都拒。
+              if (sql.includes("setup-issued-marker")) {
+                // Cue 2109 条件已发行标记：args=[encodedIssuedAt, claimAt, claimCeiling, -BASE, windowStart, maxFailures]
+                // 本次 claim 行必须仍在且仍在 TTL 内、场上无任何已发行标记行（at < -BASE）、窗口失败 <max 才落标记行。
+                const claimFresh = rows.some((r) => r.at === args[1] && r.at < args[2]);
+                const markerExists = rows.some((r) => r.at < args[3]);
+                const failures = rows.filter((r) => r.at > args[4] && r.at > 0).length;
+                if (!claimFresh || markerExists || failures >= args[5]) return { success: true, meta: { changes: 0 } };
+                rows.push({ at: args[0] });
+                return { success: true, meta: { changes: 1 } };
+              }
+              if (sql.includes("setup-claim")) {
+                // Cue 2109 claim：真实 bind 共 7 参 args=[claimAt, windowStart, max, -BASE, freshIssuedCeiling, -BASE, claimCeiling]；
+                // 失败超限、宽限内已有已发行标记（at < -BASE 且 < freshIssuedCeiling）、或已有未过期在途
+                // claim（(-BASE,0) 值域内 at<0 且 at<claimCeiling=args[6]）都拒；超宽限旧标记不挡 claim。
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
-                const blocked = failures >= args[2] || rows.some((r) => r.at === 0 || (r.at < 0 && r.at < args[3]));
+                const blocked = failures >= args[2]
+                  || rows.some((r) => (r.at < args[3] && r.at < args[4]) || (r.at < 0 && r.at > args[3] && r.at < args[6]));
                 if (blocked) return { success: true, meta: { changes: 0 } };
               } else if (sql.includes("SELECT ? WHERE")) {
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
                 if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
-              } else if (sql.includes("SELECT 0 WHERE")) {
-                // Cue 2054 条件已发行标记：args=[claimAt, windowStart, maxFailures]；
-                // 本次 claim 行必须仍在且窗口内正失败行 <max 才落 at=0 行，否则拒。
-                const claimPresent = rows.some((r) => r.at === args[0]);
-                const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
-                if (!claimPresent || failures >= args[2]) return { success: true, meta: { changes: 0 } };
-                rows.push({ at: 0 });
-                return { success: true, meta: { changes: 1 } };
-              }
-              if (sql.includes("VALUES (0)")) {
-                // Cue 2044 备用已发行标记行（不经 bind 参数）。
-                rows.push({ at: 0 });
-                return { success: true, meta: { changes: 1 } };
               }
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
@@ -121,11 +120,11 @@ export function createSetupD1({ throwOnRead = false } = {}) {
               return { success: true, meta: { changes: deleted } };
             }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
-              if (sql === "DELETE FROM setup_failures WHERE at = 0") {
-                // Cue 2054 撤销本次已发行标记行（只删 at=0 行，claim 负行由释放路径单独删）。
+              if (sql.includes("setup-expired-issued-recovery")) {
+                // Cue 2109 恢复删除：args=[-BASE, expiredCeiling]，只删已发行标记值域内超宽限的行。
                 let deleted = 0;
                 for (let i = rows.length - 1; i >= 0; i -= 1) {
-                  if (rows[i].at === 0) { rows.splice(i, 1); deleted += 1; }
+                  if (rows[i].at < args[0] && rows[i].at >= args[1]) { rows.splice(i, 1); deleted += 1; }
                 }
                 return { success: true, meta: { changes: deleted } };
               }
@@ -190,7 +189,7 @@ export function breakMarkerInserts(fake, { failAttempts = Infinity, applyFirst =
   let attempts = 0;
   fake.SPEED_DB.prepare = (sql) => {
     const stmt = orig(sql);
-    if (!sql.includes("SELECT 0 WHERE")) return stmt;
+    if (!sql.includes("setup-issued-marker")) return stmt;
     return {
       run: stmt.run,
       bind: (...args) => {
@@ -206,6 +205,28 @@ export function breakMarkerInserts(fake, { failAttempts = Infinity, applyFirst =
         };
       },
       all: stmt.all,
+    };
+  };
+  return () => { fake.SPEED_DB.prepare = orig; };
+}
+
+export function breakIssuedMarkerRevert(fake) {
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = orig(sql);
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE at = ?")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...bindArgs) => {
+        const bound = stmt.bind(...bindArgs);
+        return {
+          run: async () => {
+            if (bindArgs[0] < -4000000000000) throw new Error("issued marker revert boom");
+            return bound.run();
+          },
+          all: bound.all,
+        };
+      },
     };
   };
   return () => { fake.SPEED_DB.prepare = orig; };
