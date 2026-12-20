@@ -163,14 +163,23 @@ function buildVersionKey(now) {
   return `BEST_IPS_${now.toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z`;
 }
 
-// 版本索引里的合法键只有 buildVersionKey 产出的时间戳格式；索引被写坏（如 ["oops"]）
-// 时不得把垃圾值当有效版本键继续传播：回退轮会拿它当 LATEST_VERSION 并写出同名 KV 键
+// 版本索引里的合法键只有 buildVersionKey 产出的时间戳格式，且必须是真实存在的日历日期；
+// 索引被写坏（如 ["oops"]、2 月 31 日、非闰年 2 月 29 日）时不得把垃圾值当有效版本键继续传播：
+// 回退轮会拿它当 LATEST_VERSION 并写出同名 KV 键
 function isValidVersionKey(key) {
   if (typeof key !== "string") return false;
   const m = /^BEST_IPS_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(key);
   if (!m) return false;
-  const [, , month, day, hour, minute, second] = m;
-  return (+month >= 1 && +month <= 12 && +day >= 1 && +day <= 31 && +hour <= 23 && +minute <= 59 && +second <= 59);
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day >= 1 && day <= daysInMonth[month - 1];
 }
 
 // 回退轮的"上次成功时间"只能取旧 STATUS 里可解析的时间戳；都没有就留 null，

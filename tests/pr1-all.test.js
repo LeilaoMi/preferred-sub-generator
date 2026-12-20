@@ -49,6 +49,27 @@ test("P-01 all: 版本索引垃圾值 ['oops'] 不得当有效键（回退 + 正
   assert.equal(normal.oops, undefined);
 });
 
+test("P-01 calendar: Feb 31 与非闰年 Feb 29 不得当有效键，闰年 Feb 29 可用（回退 + 正常）", async () => {
+  const invalid = ["BEST_IPS_20260231T000000Z", "BEST_IPS_20260229T000000Z", "BEST_IPS_20260431T000000Z"];
+  const leap = "BEST_IPS_20240229T000000Z";
+  const fallback = await basePayload([...invalid, leap]);
+  assert.equal(fallback.BEST_IPS_LATEST_VERSION, leap, "无效日历日期不得顶替闰年 Feb 29 有效键");
+  assert.deepEqual(JSON.parse(fallback.BEST_IPS_VERSION_INDEX), [leap]);
+  assert.ok(fallback[leap], "闰年有效键仍可写出版本快照");
+  for (const key of invalid) assert.equal(fallback[key], undefined, `不得写出无效版本键 ${key}`);
+
+  const invalidOnly = await basePayload(invalid);
+  assert.equal(invalidOnly.BEST_IPS_LATEST_VERSION, "", "全为无效日历日期按无索引处理，latest 清空");
+  assert.deepEqual(JSON.parse(invalidOnly.BEST_IPS_VERSION_INDEX), []);
+  for (const key of invalid) assert.equal(invalidOnly[key], undefined, `不得写出无效版本键 ${key}`);
+
+  const normal = await basePayload([...invalid, leap], { previousBestIps: [], previousStatus: null });
+  const index = JSON.parse(normal.BEST_IPS_VERSION_INDEX);
+  assert.equal(index[0], "BEST_IPS_20260603T000000Z");
+  assert.ok(index.includes(leap), "正常路径保留闰年 Feb 29");
+  for (const key of invalid) assert.ok(!index.includes(key), `正常路径剔除 ${key}`);
+});
+
 test("P-02 all: Globalping fresh=0 但手机端有新记录，仍判 failed 且不推进游标（反馈照常写入）", async () => {
   const oldLastRunAt = "2026-12-07T10:00:00.000Z";
   const kvData = new Map([
