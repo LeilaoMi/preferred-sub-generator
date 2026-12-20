@@ -521,9 +521,11 @@ async function fetchRemoteSource(source, { fetchImpl, maxSourceBytes }) {
     return {
       health: {
         name: sourceName,
-        ok: true,
+        // 200 但解析出 0 个可用候选不算健康：源变空/变格式时要在 SOURCE_HEALTH 里显形（P-16）
+        ok: parsed.length > 0,
         status,
         candidates: parsed.length,
+        ...(parsed.length ? {} : { error: "0 candidates" }),
         ms: Date.now() - startedAt,
         ...(file ? { skippedFiles } : {}),
         ...(sourceType === "scrape" ? { droppedIpv6 } : {}),

@@ -59,12 +59,13 @@
 
 | 字段 | 说明 |
 |---|---|
-| `updatedAt` `ageSeconds` `status` | 最近一次 Update 的时间与语义状态：`ok` / `stale`（超 12 小时）/ `unhealthy`（超 24 小时）/ `fallback` / `error` |
+| `updatedAt` `ageSeconds` `status` | 最近一次 Update 的时间与语义状态：`ok` / `stale`（超 12 小时）/ `unhealthy`（超 24 小时）/ `fallback` / `error` / `missing`（`STATUS` 缺失或不可解析，同时 `missing: true`、`stale: true`；空池 `available=0` 报 `error`，不论时间戳新鲜与否） |
 | `available` `newAvailable` `checked` `sourceCount` | 候选池规模、本轮新扫描可用数、初筛通过数、源数量 |
-| `fallbackActive` `lastError` | 本轮可用少于 20 时保留上次结果 |
+| `fallbackActive` `lastError` | 本轮过审节点少于 20 时保留上次结果（未过审手动条目不计入这 20 个；回退轮不刷新 `updatedAt`、不新建版本键、也不覆写旧版本快照键（失败轮旧快照不进写入清单）、不追加趋势，`STATUS.verifiedAvailable` 为过审数；旧成功时间戳不可解析时 `updatedAt` 留空并报 `missing`，无有效旧版本索引时不造新版本键、版本索引为空） |
 | `speedtestLocation` `averageLatency` `averageSpeed` | 美国初筛视角的数据，仅供参考，不参与排序 |
-| `cnProbe` | 最近一轮国内实测：时间、测试数、结果数、通过数、是否被限流、三网已验证节点数 |
-| `cnHosts` | 域名体检：每个域名在 CT / CU / CM 下的 `ok` / `unstable` / `blocked` / `unknown`；匿名访问时域名打码 |
+| `cnProbe` | 最近一轮国内实测：时间、测试数、结果数、通过数、是否被限流、三网已验证节点数；`ageSeconds` / `stale` / `unhealthy`（12 / 24 小时口径）、`failed` / `failureReason`（整轮限流 / 全部创建失败 / 零结果 / 无可测目标，包括空池 `targets=0` 与创建/等待成功但零条有效结果；这类轮次不推进游标、不刷 `lastRunAt`） |
+| `cnHosts` | 域名体检：每个域名在 CT / CU / CM 下的 `ok` / `unstable` / `blocked` / `unknown`；匿名访问时域名打码；`ageSeconds` / `expired` / `unhealthy`、`dataStale` / `lastAttemptAt` / `lastError`（全失败轮旧健康只标过期，`checkedAt` 不刷新，快照缺某个运营商列表按 0 个算并告警） |
+| `sources` | 数据源健康计数 `total` / `ok` / `failed`（HTTP 200 但解析出 0 个候选算失败）；只给计数，不回显源名或地址 |
 
 ### `GET /cn-verified`
 
@@ -72,7 +73,7 @@
 
 ### `GET /health`、`GET /health/full`
 
-`/health` 公开，只返回 `{ ok }`（候选池为空时 503）。`/health/full` 需管理 token，额外返回 `bestIpsCount`、`configOk`、`configWarnings`（服务端 `VLESS_*` 模板的校验结果）。
+`/health` 公开，只返回 `{ ok }`。健康要求候选池非空且 `STATUS` 新鲜（12 小时内）：池为空、`STATUS` 缺失 / 损坏或过期都返回 503。`/health/full` 需管理 token，额外返回 `bestIpsCount`、`configOk`、`configWarnings`（服务端 `VLESS_*` 模板的校验结果），以及 `statusUpdatedAt`、`statusAgeSeconds`、`statusStale`。漏跑盲区靠 `/status` 的 `missing` / `stale` 与本接口的 503 发现（本 PR 不新增外部推送通道）。
 
 ### 管理接口
 
@@ -113,12 +114,12 @@
 | `BEST_IPS_V6` | Update | IPv6 独立池（未实测，最多 100） |
 | `CN_PENDING_IPS` | Update | 待国内验证的反代 IP（上限 `CN_PENDING_MAX`） |
 | `BEST_IPS_<时间>` `BEST_IPS_LAST` `BEST_IPS_LATEST_VERSION` `BEST_IPS_VERSION_INDEX` `BEST_IPS_EXPIRED_VERSIONS` | Update | 版本快照与索引 |
-| `BEST_IPS_TREND` `STATUS` `SOURCE_HEALTH` `LAST_RUN_*` `ALERT_STATE` | Update | 刷新趋势、状态、各源健康、告警状态 |
+| `BEST_IPS_TREND` `STATUS` `SOURCE_HEALTH` `LAST_RUN_*` `ALERT_STATE` | Update | 刷新趋势（只记真实刷新，回退轮不追加）、状态（含 `verifiedAvailable`）、各源健康、运行成败（`LAST_RUN_OK` 在回退保留旧池时为 `false`）、告警状态 |
 | `CN_PROBE_FEEDBACK` | China Probe / Host Check | 国内三网实测与手机实测记录（保留 3 天） |
-| `CN_PROBE_STATE` | China Probe | 最近一轮概况、游标、`defaultIsp`、`landing`、`publicVerified` |
+| `CN_PROBE_STATE` | China Probe | 最近一轮概况、游标、`defaultIsp`、`landing`、`publicVerified`、`failed` / `failureReason`（失败轮游标与 `lastRunAt` 不推进） |
 | `CN_VERIFIED` | China Probe / Host Check | 国内已验证快照（`all` / `CT` / `CU` / `CM`） |
 | `CN_COMMUNITY` | China Probe | 从 `COMMUNITY_POOL_URL` 拉取的社区池 |
-| `CN_HOST_HEALTH` `CN_HOST_ALERT_STATE` | Host Check | 域名体检历史（每域名每运营商最近 12 次）与告警状态 |
+| `CN_HOST_HEALTH` `CN_HOST_ALERT_STATE` | Host Check | 域名体检历史（每域名每运营商最近 12 次；全失败轮标 `stale` 并记 `lastAttemptAt` / `lastError`，`checkedAt` 不刷新）与告警状态 |
 | `IP_FEEDBACK` | `/api/ip-feedback` | 未绑定 D1 时的逐 IP 实测 |
 | `SPEED_FEEDBACK` | `/api/speedtest-feedback` | 未绑定 D1 时的浏览器测速 |
 | `ADMIN_TOKEN_SHA256` | `/api/admin-setup` | 网页设置的管理 token 哈希 |

@@ -189,6 +189,8 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `ALERT_REPEAT_HOURS` | Update | `24` | 同一告警的重复提醒间隔（小时） |
 | `UPDATE_WEBHOOK_ALWAYS` | Update | 空 | `1`：每次刷新都推送，而不只在状态变化时 |
 
+注：`ALERT_*` 数值变量未设时 GitHub 注入的是空字符串，代码按未设处理走默认值，不会变成 `0`；只有显式填 `0` 才按 `0` 生效。
+
 </details>
 
 ### Cloudflare Pages 环境变量
@@ -298,8 +300,10 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 
 打开 `https://你的部署域名/status`：
 
-- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点。
-- `cnHosts`：每个域名在电信、联通、移动下的状态：`ok`、`unstable`、`blocked` 或 `unknown`。匿名访问时域名打码，带只读 token 才显示全名。
+- `status`：`STATUS` 缺失或损坏时为 `missing`（同时有 `missing: true`），不会报 `ok`；缺失按班次漏跑处理，用带外监控盯 `/health` 即可发现。
+- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点；`ageSeconds` / `stale` / `unhealthy` 按 12 / 24 小时判新旧，`failed` / `failureReason` 标明整轮限流、全创建失败、零结果或无可测目标（空池没目标可测也判失败；Globalping 零有效结果即判失败，哪怕手机端有新记录也一样，手机记录仍照常合并写入反馈；这类轮次不推进游标、不刷 `lastRunAt`）。
+- `cnHosts`：每个域名在电信、联通、移动下的状态：`ok`、`unstable`、`blocked` 或 `unknown`。匿名访问时域名打码，带只读 token 才显示全名；`expired` / `dataStale` / `lastError` 表示只有旧健康数据（全失败轮只标过期，不刷新 `checkedAt`）。
+- `sources`：各数据源健康计数（总数 / 健康 / 失败）。源返回 200 但解析出 0 个可用候选也算失败；只给计数，不回显源名或地址。
 
 某个运营商显示 `blocked`，说明这个域名在这张网上被封（通常是 SNI 层面）。**换 IP 没用，只能换域名。**
 
@@ -348,7 +352,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 - **`workers.dev` 在国内基本不可用**，不要用作节点域名；`pages.dev` 也有被干扰的风险。
 - **美国能通不代表国内能通。** 同一个 IP 配同一个域名，美国返回 200，国内可能返回 `1034`，只有国内组合测能判断。
 - **出口 IP 不可控。** Cloudflare 访问目标网站时的出口 IP 由 Cloudflare 分配，本项目只能影响入口（以及通过 `SUB_LANDING` 影响出口所在机房）。
-- **Globalping 有额度限制。** 手动连续触发任务可能被限流；被限流时本轮提前结束，已测结果照常写入，不会清空数据。
+- **Globalping 有额度限制。** 手动连续触发任务可能被限流；被限流时本轮提前结束，已测结果照常写入，不会清空数据。整轮限流、全部创建失败或零结果（包括创建/等待都成功但没有任何一条有效结果）时该班判失败（非 0 退出），游标与上次运行时间不推进。
 - **IPv6 未经实测。** GitHub Actions 没有 IPv6 出口，IPv6 候选只进独立池，仅在 `?ip6=1` 时追加。
 
 ## 常见问题
@@ -391,7 +395,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 <details>
 <summary><b>`/status` 里 <code>fallbackActive: true</code> 是什么意思？</b></summary>
 
-本次 Update 美国初筛可用节点少于 20 个，为防止候选池被清空，保留了上一次的结果。偶发无需处理；连续出现会触发告警。
+本次 Update 过审节点（美国初筛拿到 Cloudflare trace 的，未过审手动条目不计入）少于 20 个，为防止候选池被清空，保留了上一次的结果。保留旧池不算成功：`LAST_RUN_OK=false`、`updatedAt` 停在上次成功时间、不新建版本快照、也不覆写旧版本快照键（失败轮旧快照不进写入清单，latest 仍指向 KV 里原样保留的旧快照）。旧 `STATUS` 没有可解析的成功时间戳时 `updatedAt` 留空（`/health` 报不健康、`/status` 报 `missing`），不拿本轮时间冒充；旧版本索引不存在或损坏时也不造新的时间戳版本键。偶发无需处理；连续出现会在 `/status` 留痕，连续 3 次触发告警。
 
 </details>
 
