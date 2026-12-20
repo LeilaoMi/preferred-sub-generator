@@ -82,6 +82,11 @@ export function createSetupD1({ throwOnRead = false } = {}) {
                 const failures = rows.filter((r) => r.at > args[1] && r.at > 0).length;
                 if (failures >= args[2]) return { success: true, meta: { changes: 0 } };
               }
+              if (sql.includes("VALUES (0)")) {
+                // Cue 2044 备用已发行标记行（不经 bind 参数）。
+                rows.push({ at: 0 });
+                return { success: true, meta: { changes: 1 } };
+              }
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
             }

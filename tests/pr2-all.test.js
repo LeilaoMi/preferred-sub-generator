@@ -640,6 +640,71 @@ test("P-12 cue2030: two concurrent correct-code requests issue at most one token
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 0);
 });
 
+// Cue 2044：让标记写入抛错（UPDATE 必挂；insert:true 时备用 VALUES(0) 插入也挂）。
+function breakMarkerWrites(fake, { insert = false } = {}) {
+  const orig = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const markerWrite = sql.startsWith("UPDATE setup_failures") || (insert && sql.includes("VALUES (0)"));
+    if (!markerWrite) return orig(sql);
+    const boom = async () => { throw new Error("marker write boom"); };
+    return { bind: () => ({ run: boom, all: boom }), run: boom, all: boom };
+  };
+  return () => { fake.SPEED_DB.prepare = orig; };
+}
+
+test("P-12 cue2044: marker UPDATE failure falls back to a persisted at=0 marker; after claim expiry + KV stale miss a second correct code still cannot re-issue (Cue repro)", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  breakMarkerWrites(fake);
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 200, "fallback marker insert persists, so issuance succeeds exactly once");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1, "the fallback at=0 marker row is persisted");
+  // Cue 复现后半：claim 到期（负行改成早已过期的时刻）+ KV 陈旧读 miss → 第二个正确请求不得再发。
+  for (const row of fake._rows) if (row.at < 0) row.at = -1;
+  kv._data.delete(KV_ADMIN_TOKEN_KEY);
+  const second = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(second.status, 403, "the persisted marker blocks re-issuance without relying on KV visibility");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the second request wrote no token");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+});
+
+test("P-12 cue2044: marker persistence ultimately failing rolls back KV, returns 503 never 200, and the same code can retry", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const restorePrepare = breakMarkerWrites(fake, { insert: true });
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 503, "marker not persisted means never 200");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "the written token was rolled back");
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 0, "no marker leaked into D1");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 0, "claim released after successful rollback");
+  restorePrepare();
+  const second = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(second.status, 200, "the same setup code can retry once D1 writes work");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(fake._rows.filter((r) => r.at === 0).length, 1);
+});
+
+test("P-12 cue2044: marker ultimate failure + KV rollback delete failure still never returns 200; the kept claim blocks an immediate second correct request", async () => {
+  resetRateLimit();
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  breakMarkerWrites(fake, { insert: true });
+  kv.delete = async () => { throw new Error("kv delete boom"); };
+  const first = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(first.status, 503, "double fault still never returns 200 (token was never disclosed)");
+  assert.equal(fake._rows.filter((r) => r.at < 0).length, 1, "claim is kept (not released) when rollback delete fails");
+  const second = await handleAdminSetupPost(setupPost(CODE), env);
+  // 同一假 KV 里未回滚掉的 token 还在，setupLocked 先挡（403）；换到陈旧读 miss 的 PoP
+  // 则由保留的在途 claim 在门控处挡（409）。两条路都挡住，不会再发行。
+  assert.equal(second.status, 403, "an immediate second correct request is still blocked (setupLocked sees the kept token)");
+});
+
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {
   for (const name of ["uuid", "sni", "host", "path", "port", "security"]) {
     assert.ok(SUB_CACHE_PARAMS.includes(name), `${name} must separate /sub cache keys`);
