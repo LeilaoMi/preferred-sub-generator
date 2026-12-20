@@ -36,13 +36,21 @@ export async function handleSpeedtestFeedbackPost(request, env) {
   }
 
   const clientIp = getClientIp(request);
+  let clientHash;
+  try {
+    clientHash = await hashClientIp(clientIp, await resolveHashSalt(env));
+  } catch (error) {
+    // P-33：无法建立共享盐时拒绝落库回 503，不用只在本地成立的分歧盐凑数（哈希将不可比）。
+    console.warn(`speed feedback salt unavailable: ${error?.message || error}`);
+    return jsonResponse({ ok: false, error: "测速反馈保存失败，请稍后重试" }, 503);
+  }
   const entry = {
     at: new Date().toISOString(),
     colo,
     ipCountry,
     isp,
     speedMbps: Math.round(speedMbps * 100) / 100,
-    clientHash: await hashClientIp(clientIp, await resolveHashSalt(env)),
+    clientHash,
   };
 
   // 没绑 D1 时回退 KV 会每次写一次 KV；匿名请求能把全账号每天 1000 次免费写额度刷光，

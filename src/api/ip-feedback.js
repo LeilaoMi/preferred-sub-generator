@@ -372,7 +372,14 @@ export async function handleIpFeedbackPost(request, env) {
   if (!raw || raw.length === 0) return jsonResponse({ error: "results must be a non-empty array" }, 400);
   if (raw.length > MAX_RESULTS) return jsonResponse({ error: `Too many results (max ${MAX_RESULTS})` }, 400);
 
-  const clientHash = await hashClientIp(getClientIp(request), await resolveHashSalt(env));
+  let clientHash;
+  try {
+    clientHash = await hashClientIp(getClientIp(request), await resolveHashSalt(env));
+  } catch (error) {
+    // P-33：无法建立共享盐时拒绝保存回 503，不用分歧的本地盐生成不可比的哈希。
+    console.warn(`ip feedback salt unavailable: ${error?.message || error}`);
+    return jsonResponse({ error: "反馈保存暂时不可用，请稍后重试" }, 503);
+  }
   const at = new Date().toISOString();
   const entries = raw
     .map((item) => normalizeEntry({ ...item, at, clientHash }))

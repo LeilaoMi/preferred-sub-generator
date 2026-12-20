@@ -26,9 +26,11 @@ function setupCodeOk(env, candidate) {
 // P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。设置窗口期再加一层 KV 持久锁：
 // 15 分钟窗口内错 5 次锁 15 分钟。KV 没有 CAS/原子自增，单键计数器跨 isolate 并发读-改-写会互相覆盖丢计数，
 // 所以计数采取双轨：单键状态（快路径）+ 追加式尝试日志（每次错误写一条独立键、永不回写覆盖，覆盖丢的计数
-// 由日志列表补齐）。判定锁定取两者最大值；任何状态损坏/缺字段、KV 读写/列表失败都按 503 拒绝，不按零状态放行。
-// 同 isolate 内的临界区另用串行锁包住。残余：KV 列表最终一致，异 isolate 刚写的日志可能延迟可见（通常秒级、
-// 最长可达约 60 秒），窗口内可被多算几次发现起点，但计数不会因覆盖而永久丢失。设置码建议 16 位以上随机串兜底。
+// 由日志列表补齐）。判定锁定取两者最大值（另含单键 failures 达上限的信号）；任何状态损坏/缺字段/语义不可能、
+// KV 读写/列表失败都按 503 拒绝，不按零状态放行。同 isolate 内的临界区另用串行锁包住，失败写后
+// 还会复查一次并把日志推导的锁回写单键。残余：KV 最终一致（列表/读取可延迟约 60 秒），跨 isolate
+// 同时在途的请求在任何写入可见前无法被原子拦住，超额量至多为在途并发数；顺序到达的请求一旦写入
+// 可见即锁定。设置码建议 16 位以上随机串兜底。
 // 锁自动过期，不会把部署者永久锁死；设置成功时先清日志并确认状态可写，再落 token。
 export const SETUP_ATTEMPTS_KEY = "SETUP_ATTEMPTS";
 const SETUP_MAX_FAILURES = 5;
@@ -65,6 +67,10 @@ async function readSetupAttempts(env) {
     if (typeof value !== "number" || !Number.isFinite(value)) throw setupAttemptsUnavailable();
     state[field] = value;
   }
+  // 语义不可能的状态（负数/非整数计数）同样按损坏拒绝，不能靠数值类型合法蒙混放行。
+  if (!Number.isInteger(state.failures) || state.failures < 0 || state.windowStart < 0 || state.blockedUntil < 0) {
+    throw setupAttemptsUnavailable();
+  }
   return state;
 }
 
@@ -100,6 +106,12 @@ async function listSetupAttemptTimes(env) {
 // 锁定判定取单键状态与尝试日志的最大值：单键计数即使被跨 isolate 覆盖丢了，日志条数仍能补上锁。
 function effectiveSetupBlockedUntil(state, logTimes, now) {
   let blockedUntil = state?.blockedUntil > now ? state.blockedUntil : 0;
+  // 语义一致性：failures 已达上限却没有 blockedUntil（被覆盖回 0 或矛盾状态），不能当作未锁定放行正确码；
+  // 按窗口起点 + 窗口 + 锁时长重构锁定终点，窗口与锁都过期后自然失效，不会永久锁死。
+  if (state && state.failures >= SETUP_MAX_FAILURES && !(state.blockedUntil > 0)) {
+    const derived = state.windowStart + SETUP_WINDOW_MS + SETUP_LOCK_MS;
+    if (derived > now) blockedUntil = Math.max(blockedUntil, derived);
+  }
   const inWindow = logTimes.filter((at) => at > now - SETUP_WINDOW_MS);
   if (inWindow.length >= SETUP_MAX_FAILURES) {
     blockedUntil = Math.max(blockedUntil, inWindow.reduce((a, b) => Math.max(a, b), 0) + SETUP_LOCK_MS);
@@ -233,6 +245,26 @@ export async function handleAdminSetupPost(request, env) {
       }
       if (!setupCodeOk(env, body && body.setupCode)) {
         await recordSetupFailure(env, now, attempts);
+        // 写后复查：并发/跨 isolate 时，本次写入落地后其他尝试可能已让日志条数或计数达到上限，
+        // 复查到锁直接回 429（第 5 次错误使锁成立时本响应即为 429），并把日志推导出的锁定回写
+        // 单键，让读不到最新日志列表、但读得到单键的 isolate 也能看到锁定。
+        const afterState = await readSetupAttempts(env);
+        const afterLogTimes = await listSetupAttemptTimes(env);
+        const afterBlockedUntil = effectiveSetupBlockedUntil(afterState, afterLogTimes, now);
+        if (afterBlockedUntil > now) {
+          if (afterState) {
+            const inWindowLogs = afterLogTimes.filter((at) => at > now - SETUP_WINDOW_MS).length;
+            if (afterState.blockedUntil < afterBlockedUntil || afterState.failures < inWindowLogs) {
+              await writeSetupAttempts(env, {
+                failures: Math.max(afterState.failures, inWindowLogs),
+                windowStart: afterState.windowStart,
+                blockedUntil: afterBlockedUntil,
+              });
+            }
+          }
+          const retryAfter = Math.ceil((afterBlockedUntil - now) / 1000);
+          return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+        }
         return jsonResponse({ error: "设置码不正确" }, 403);
       }
       const token = String(body && body.token ? body.token : "").trim();

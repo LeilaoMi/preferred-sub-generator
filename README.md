@@ -202,7 +202,7 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP）。关闭匿名时以仓库变量 `vars.SUB_PUBLIC` 为持久来源（设为 `0`）：部署工作流把它传给 bootstrap 写进运行时 `wrangler.toml` 的 `[vars]` 并随部署生效；Pages 仪表盘变量仅作同值镜像，只设仪表盘明文变量可能在部署时被清掉、不会持久生效 |
 | `SUB_READ_TOKEN` | 空 | 只读 token（`?t=` 或 `Authorization: Bearer`），用于订阅类接口 |
 | `SUB_TOKEN` | 空 | 管理 token，用于 `/health/full`、`/api/template`、`/api/ip-feedback` 等；也可以用 `/setup.html` 存进 KV |
-| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位，建议 16 位以上随机串）；错 5 次锁 15 分钟（次数存 KV 单键计数器并附追加式尝试日志，跨 isolate 覆盖丢的计数由日志补齐；状态损坏/缺字段或 KV 读/写/列表异常时设置请求直接拒绝、不放行） |
+| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位，建议 16 位以上随机串）；错 5 次锁 15 分钟（次数存 KV 单键计数并附追加式尝试日志：单键计数达上限、日志条数达上限、或日志在失败写后复查时使锁成立都触发锁定并回 429，锁定还回写单键供其他 isolate 读取；`failures` 达上限却无 `blockedUntil` 的矛盾状态按窗口重构锁定期；状态损坏/缺字段/语义不可能或 KV 读/写/列表异常时直接拒绝、不放行。残余：KV 最终一致下跨 isolate 同时在途的尝试在写入可见前无法原子拦住，超额至多为在途并发数） |
 | `SUB_RELAY_BONUS_MS` | `60` | 反代 IP（`relay-*`、`cmliu*` 源）国内实测通过时的排序加分（ms），`0` 关闭；负数 / 非法回退为 60，上限 200 |
 | `SUB_LANDING` | 跟随 Actions | 落地白名单；不填时使用 China Probe 写入 KV 的那份 |
 | `SUB_DEFAULT_ISP` | 跟随 Actions | 默认运营商；不填时使用 China Probe 写入 KV 的那份 |
@@ -219,7 +219,7 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `SUB_TOKEN_ROTATE_DAYS` | 只读 token 按天数周期自动派生轮换，默认关闭 |
 | `SUB_ALLOWED_IPS` | token 鉴权接口的来源 IP 白名单，逗号分隔 |
 | `ALLOW_QUERY_TOKEN` | `1`：管理接口额外接受 `?token=`（默认只接受 `Authorization: Bearer`） |
-| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时自动生成一把随机盐存进 KV（`SPEEDTEST_CLIENT_HASH_SALT`），不再裸哈希；未配置盐且 KV 不可用期间不同 isolate 的随机盐可能不一致（只影响同一访客哈希的分组一致性，不降低抗穷举性），需要跨 isolate 硬一致时请直接配置本变量 |
+| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时自动生成一把随机盐存进 KV（`SPEEDTEST_CLIENT_HASH_SALT`），不再裸哈希：写入后回读收敛、缓存盐短 TTL 到期回读 KV，把冷启动窗口压到 KV 传播时延内；KV 绑定缺失或读写失败且尚无缓存盐时拒绝本次反馈并回 503，不生成只在单个 isolate 成立的分歧盐。残余仅冷启动传播窗口内可能短时不一致，需要跨 isolate 硬一致时请直接配置本变量 |
 | `SUB_RTT_DROP_MS` | 实测延迟超过该值不算通过，默认 `1000` |
 | `SUB_PREFERRED_PORTS` | 覆盖端口优先顺序，如 `443,8443,2053` |
 | `SUB_ROTATE_HOSTS` / `CHECK_HOSTS` | 与 Actions 同名变量含义相同，Pages 端优先 |
@@ -335,9 +335,9 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 - **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。部署侧生效 `SUB_PUBLIC=0`（即仓库变量 `vars.SUB_PUBLIC` 已设为 `0` 并重新部署一次）后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。公开模式下匿名 `/sub` 响应会经 Cache API 存入边缘缓存 600 秒（代码显式 match/put、缓存键含订阅格式并带 `Vary: User-Agent`；带 token 的响应不缓存），`/best`、`/versions` 同样走 Cache API 但只保留 60 秒；匿名读另有 60 次/分钟限流，edgetunnel 旁路同样计数。
 - **管理 token 只走请求头。** 管理接口默认只接受 `Authorization: Bearer`，不要把管理 token 拼进 URL 或客户端订阅。
-- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位，建议 16 位以上）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。设置码错 5 次在 KV 里锁 15 分钟（跨 isolate 生效，单键计数被覆盖丢失时追加式尝试日志补齐；尝试状态损坏或 KV 异常时直接拒绝设置），锁满自动过期。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
+- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位，建议 16 位以上）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。设置码错 5 次在 KV 里锁 15 分钟（跨 isolate 生效：单键计数与追加式尝试日志双轨，覆盖丢的计数由日志补齐，失败写后复查即时回 429 并回写锁定；`failures` 达上限与 `blockedUntil` 矛盾的状态重构锁定期；尝试状态损坏或 KV 异常时直接拒绝设置），锁满自动过期。KV 最终一致下同时在途的跨 isolate 尝试仍可能有至多在途并发数的超额，靠同 isolate 串行锁、按 IP 限流与长设置码兜底。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
 - **状态页打码。** `/status` 对匿名访问只显示 `a***.example.com` 这样的域名。
-- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时自动生成随机盐存进 KV。未绑定 D1 时，匿名测速结果不落库；绑定 D1 时匿名回测限流 3 次/分钟，表内只保留最近 90 天、最多 5000 行（写入前先清理腾位，插入再以单语句计数守卫原子封顶，并发写入也不会突破上限；清理失败则本次不落库并回 503）。内存限流按 isolate 计数，要硬限流请在 Zone/WAF 层加规则。
+- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时自动生成随机盐存进 KV（写入后回读收敛 + 短 TTL 回读；无共享盐可建时拒绝落库回 503，冷启动传播窗口外的跨 isolate 一致性要硬保证请配置 `IP_HASH_SALT`）。未绑定 D1 时，匿名测速结果不落库；绑定 D1 时匿名回测限流 3 次/分钟，表内只保留最近 90 天、最多 5000 行（写入前先清理腾位，插入再以单语句计数守卫原子封顶，并发写入也不会突破上限；清理失败则本次不落库并回 503）。内存限流按 isolate 计数，要硬限流请在 Zone/WAF 层加规则。
 - **静态页面安全头。** `public/_headers` 禁止被 iframe 嵌入并带 CSP；`robots.txt` 禁止索引。
 - **仓库扫描。** Security 工作流在 push 与 PR 上做密钥泄露与代码扫描。请勿把真实 UUID、token 提交进仓库。
 

@@ -70,7 +70,16 @@ function createD1Env() {
       return statement;
     },
   };
-  return { SPEED_DB: db, _rows: rows };
+  const kvData = new Map();
+  return {
+    SPEED_DB: db,
+    _rows: rows,
+    // P-33 三轮：无环境盐时盐经 KV 协调建立，D1-only env 也需带 KV 否则回 503
+    SUB_KV: {
+      async get(key) { return kvData.get(key) ?? null; },
+      async put(key, value) { kvData.set(key, value); },
+    },
+  };
 }
 
 function feedbackRequest(body, token) {

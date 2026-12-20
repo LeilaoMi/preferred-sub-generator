@@ -103,7 +103,8 @@ test("P-12: wrong setup codes lock the setup window in KV (cross-isolate), corre
   const ip = "198.51.100.77";
   for (let i = 0; i < 5; i += 1) {
     const res = await handleAdminSetupPost(setupPost(ip, "wrong-" + i), env);
-    assert.equal(res.status, 403, `wrong attempt ${i + 1}`);
+    // 第 5 次错误写后复查即触发锁定，回 429（此前在第 6 次才回 429）
+    assert.equal(res.status, i < 4 ? 403 : 429, `wrong attempt ${i + 1}`);
   }
   assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false);
   const locked = await handleAdminSetupPost(setupPost(ip, "correct-setup-code-9"), env);
@@ -153,7 +154,7 @@ function speedPost(ip, token) {
 
 test("P-11: anonymous D1 speedtest writes get the strict 3/min limit, admin writes do not", async () => {
   resetRateLimit();
-  const env = createFakeD1([]);
+  const env = { ...createFakeD1([]), SUB_KV: createMapKv() };
   const ip = "203.0.113.44";
   for (let i = 0; i < 3; i += 1) {
     assert.equal((await handleSpeedtestFeedbackPost(speedPost(ip), env)).status, 200);

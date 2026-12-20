@@ -49,14 +49,17 @@ export function hashSalt(env = {}) {
 }
 
 export const KV_HASH_SALT_KEY = "SPEEDTEST_CLIENT_HASH_SALT";
+// 缓存盐只在短 TTL 内复用，到期回 KV 回读：冷启动并发写出的盐在 KV 传播后收敛到同一把，
+// 不让某个 isolate 长期抱着自己生成、与别人不同的盐。
+export const HASH_SALT_CACHE_TTL_MS = 60_000;
 let isolateSalt = "";
+let isolateSaltExpiresAt = 0;
 let saltResolvePromise = null;
-let unsaltedWarned = false;
 
 export function resetHashSaltCache() {
   isolateSalt = "";
+  isolateSaltExpiresAt = 0;
   saltResolvePromise = null;
-  unsaltedWarned = false;
 }
 
 function randomHashSalt() {
@@ -69,54 +72,68 @@ function isUsableSalt(value) {
   return typeof value === "string" && value.length >= 16;
 }
 
-async function resolveSaltViaKv(env) {
+function hashSaltUnavailable(error) {
+  const err = new Error("hash salt unavailable");
+  err.code = "HASH_SALT_UNAVAILABLE";
+  if (error !== undefined) err.cause = error;
+  return err;
+}
+
+async function resolveSaltViaKv(env, now) {
+  const kv = env?.SUB_KV;
+  // 无 KV 绑定时无法与其它 isolate 协调出同一把盐：宁可拒绝本次反馈（调用方回 503），也不生成
+  // 只在本 isolate 成立的随机盐长期缓存——那样与别处存下的哈希不可比。
+  if (!kv || typeof kv.get !== "function" || typeof kv.put !== "function") throw hashSaltUnavailable();
+  let stored;
   try {
-    const stored = await env?.SUB_KV?.get(KV_HASH_SALT_KEY);
-    if (isUsableSalt(stored)) {
-      isolateSalt = stored;
-      return stored;
-    }
-  } catch {
-    // KV 读不到时用本次生成的本地盐
+    stored = await kv.get(KV_HASH_SALT_KEY);
+  } catch (error) {
+    // 已有缓存盐时沿用它（同一把 KV 盐的历史值），不因一次回读失败改盐或拒绝；
+    // 从未建立过缓存盐则无共享盐可用，直接拒绝。
+    if (isolateSalt) return isolateSalt;
+    throw hashSaltUnavailable(error);
+  }
+  if (isUsableSalt(stored)) {
+    isolateSalt = stored;
+    isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
+    return stored;
   }
   const generated = randomHashSalt();
-  if (!generated) {
-    if (!unsaltedWarned) {
-      unsaltedWarned = true;
-      console.warn("IP_HASH_SALT/SUB_TOKEN 未配置且无法生成随机盐，测速回传的客户端 IP 哈希将未加盐；请设置 IP_HASH_SALT 环境变量");
-    }
-    return "";
+  if (!generated) throw hashSaltUnavailable();
+  try {
+    await kv.put(KV_HASH_SALT_KEY, generated);
+  } catch (error) {
+    throw hashSaltUnavailable(error);
   }
   isolateSalt = generated;
+  isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
   try {
-    await env?.SUB_KV?.put(KV_HASH_SALT_KEY, generated);
-  } catch {
-    // KV 写失败时仍用本地随机盐，至少本 isolate 内不裸奔
-  }
-  try {
-    // 写后回读一次：并发冷启动下若 KV 里已是另一把盐，以 KV 为准收敛，避免各 isolate 长期用不同盐分组。
-    const storedAgain = await env?.SUB_KV?.get(KV_HASH_SALT_KEY);
-    if (isUsableSalt(storedAgain) && storedAgain !== generated) {
+    // 写后回读一次：并发冷启动下若 KV 里已是另一把盐，以 KV 为准收敛。
+    const storedAgain = await kv.get(KV_HASH_SALT_KEY);
+    if (isUsableSalt(storedAgain)) {
       isolateSalt = storedAgain;
+      isolateSaltExpiresAt = now + HASH_SALT_CACHE_TTL_MS;
       return storedAgain;
     }
   } catch {
-    // 回读失败时保留本地盐
+    // 回读失败保留刚写入的盐，TTL 到期后回读收敛
   }
   return generated;
 }
 
-// P-33 复审：并发首调共享同一次解析（同 isolate 内只生成一把盐）。边界：未配置 IP_HASH_SALT/SUB_TOKEN
-// 且 KV 不可用时，各 isolate 的随机盐可能不同——这只影响同一访客哈希在 isolate 间的分组一致性，每把盐本身
-// 都是不可预测的随机值，不降低抗穷举性；要跨 isolate 硬一致请直接配置 IP_HASH_SALT 环境变量。
-export async function resolveHashSalt(env = {}) {
+// P-33 三轮复审：未配 IP_HASH_SALT/SUB_TOKEN 时的盐只能靠 KV 协调——写入后回读收敛 + 短 TTL 回读，
+// 把各 isolate 分歧压到冷启动传播窗口内；KV 缺失/读写失败且无缓存盐时拒绝建立本地分歧盐（调用方回 503）。
+// 残余：冷启动传播窗口（约 KV 最终一致时延）内不同 isolate 仍可能短时用不同盐；要完全消除请配置 IP_HASH_SALT。
+export async function resolveHashSalt(env = {}, now = Date.now()) {
   const configured = hashSalt(env);
   if (configured) return configured;
-  if (isolateSalt) return isolateSalt;
-  if (!saltResolvePromise) saltResolvePromise = resolveSaltViaKv(env);
-  const salt = await saltResolvePromise;
-  if (!isolateSalt) saltResolvePromise = null;
-  return salt;
+  if (isolateSalt && now < isolateSaltExpiresAt) return isolateSalt;
+  if (!saltResolvePromise) {
+    saltResolvePromise = resolveSaltViaKv(env, now).finally(() => {
+      saltResolvePromise = null;
+    });
+  }
+  return saltResolvePromise;
 }
 
 export async function pruneSpeedFeedback(db, nowIso = new Date().toISOString(), maxRows = SPEED_FEEDBACK_MAX_ROWS) {

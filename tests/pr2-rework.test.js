@@ -128,7 +128,8 @@ test("P-12 rework: concurrent wrong codes are serialized and count fully before 
   const results = await Promise.all(
     [0, 1, 2, 3, 4].map((i) => handleAdminSetupPost(setupPost(`198.51.100.${100 + i}`, "wrong-" + i), env)),
   );
-  assert.deepEqual(results.map((r) => r.status), [403, 403, 403, 403, 403]);
+  // 同 isolate 串行化后前 4 次回 403，第 5 次写后复查触发锁定回 429
+  assert.deepEqual(results.map((r) => r.status), [403, 403, 403, 403, 429]);
   const state = JSON.parse(kv._data.get("SETUP_ATTEMPTS"));
   assert.equal(state.failures, 5, "no concurrent failure count is lost inside the isolate");
   assert.ok(state.blockedUntil > Date.now());
@@ -211,15 +212,14 @@ test("P-33 rework: concurrent cold starts resolve to one shared salt persisted i
   }
 });
 
-test("P-33 rework: KV failure still yields a stable non-empty salt within the isolate", async () => {
+test("P-33 rework3: KV failure with no established salt rejects instead of caching a divergent local salt", async () => {
   resetHashSaltCache();
   try {
     const kv = createMapKv({}, { throwAll: true });
     const env = { SUB_KV: kv };
-    const first = await resolveHashSalt(env);
-    const second = await resolveHashSalt(env);
-    assert.ok(first.length >= 16);
-    assert.equal(first, second);
+    await assert.rejects(() => resolveHashSalt(env), /hash salt unavailable/);
+    // 失败不缓存：再次调用仍拒绝，而不是抱着一把只在本 isolate 成立的盐继续用。
+    await assert.rejects(() => resolveHashSalt(env), /hash salt unavailable/);
   } finally {
     resetHashSaltCache();
   }
