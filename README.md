@@ -279,7 +279,7 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 第二种方式的安装与使用见 [docs/termux.md](docs/termux.md)。
 
 > [!IMPORTANT]
-> `update.yml` 每轮还会从**仓库主人自己的** `<你的用户名>/cf-termux-pick` 拉取 `best-ips.txt`，同步为当次运行的手动置顶（不提交回仓库）；没有这个仓库或拉不到时沿用 `sources/edge/manual.txt`。Fork 后无需改工作流。该仓库需设为**公开**：工作流用默认 token 检出，默认不支持私有仓库。按 `best-ips.txt` 文件自己的最后变更时间判断（秒级精度）：14 天（1209600 秒）以上没更新、或时间戳在未来时跳过同步、沿用仓库现有 `manual.txt`，并在日志打 warning；最后更新时间取不到（`git log` 无输出）时同样跳过同步并打 warning——无法确认新鲜度时不让可能陈旧的快照覆盖 `manual.txt`。
+> `update.yml` 每轮还会从**仓库主人自己的** `<你的用户名>/cf-termux-pick` 拉取 `best-ips.txt`，同步为当次运行的手动置顶（不提交回仓库）；没有这个仓库或拉不到时沿用 `sources/edge/manual.txt`。Fork 后无需改工作流。该仓库需设为**公开**：工作流用默认 token 检出，默认不支持私有仓库。按 `best-ips.txt` 文件自己的最后变更时间判断（秒级精度）：超过 14 天（1209600 秒）没更新（恰好满 1209600 秒仍同步）、或时间戳在未来时跳过同步、沿用仓库现有 `manual.txt`，并在日志打 warning；最后更新时间取不到（`git log` 无输出）时同样跳过同步并打 warning——无法确认新鲜度时不让可能陈旧的快照覆盖 `manual.txt`。
 
 ## 接口与状态页
 
