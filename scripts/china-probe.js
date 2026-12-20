@@ -430,10 +430,12 @@ export async function runChinaProbe({ kv, fetchImpl = fetch, token = "", budget 
   // 零结果/限流轮次不算成功：不推进游标、不刷新 lastRunAt，CLI 以非 0 退出让班次标红（P-02/P-06）
   const quotaExhausted = remaining !== null && effectiveBudget === 0;
   // 创建/等待都"成功"但零条有效 entry（空 results、全是探针超时被忽略等）同样算零结果（P-02 复审）
-  const zeroResult = targets.length > 0 && fresh.length === 0 && phone.length === 0;
-  const globalpingAllFailed = targets.length > 0 && fresh.length === 0 && createFailures > 0;
-  const failed = quotaExhausted || rateLimited || zeroResult || globalpingAllFailed;
-  const failureReason = quotaExhausted ? "quota-exhausted" : rateLimited ? "rate-limited" : globalpingAllFailed ? "all-create-failed" : zeroResult ? "zero-result" : null;
+  // Globalping 本轮零有效结果即整轮失败：哪怕手机端有新记录，也不能证明探测链路通畅，
+  // 游标与 lastRunAt 不推进（手机记录仍照常合并写入反馈）（P-02 复审二轮）
+  const globalpingNoResult = targets.length > 0 && fresh.length === 0;
+  const globalpingAllFailed = globalpingNoResult && createFailures > 0;
+  const failed = quotaExhausted || rateLimited || globalpingNoResult;
+  const failureReason = quotaExhausted ? "quota-exhausted" : rateLimited ? "rate-limited" : globalpingAllFailed ? "all-create-failed" : globalpingNoResult ? "zero-result" : null;
   if (failed) console.error(`本轮判定失败（${failureReason}）：测过 ${targets.length} 个、Globalping 结果 ${fresh.length} 条、创建失败 ${createFailures}、等待失败 ${waitFailures}，游标与 lastRunAt 不推进`);
   let verified = null;
   if (fresh.length > 0 || phone.length > 0 || kept.length !== previous.length) {

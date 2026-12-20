@@ -83,7 +83,7 @@ test("P-16: HTTP 源 200 但 0 候选记 ok:false，健康源 ok:true，500 源 
 test("P-01/P-07: 未过审手动条目凑数不顶替旧池，回退不刷 updatedAt/版本/趋势，LAST_RUN_OK=false", async () => {
   const manualText = Array.from({ length: 25 }, (_, i) => `1.1.1.${i + 1}`).join("\n");
   const previousBestIps = [{ address: "9.9.9.9", port: 443, name: "旧节点" }];
-  const previousVersionIndex = ["BEST_IPS_OLD_NEW", "BEST_IPS_OLD_1"];
+  const previousVersionIndex = ["BEST_IPS_20260602T000000Z", "BEST_IPS_20260601T000000Z"];
   const previousTrend = [
     { date: "2026-06-02T00:00:00.000Z", available: 1, newAvailable: 1, averageLatency: 10, fallbackActive: false },
   ];
@@ -114,7 +114,7 @@ test("P-01/P-07: 未过审手动条目凑数不顶替旧池，回退不刷 updat
   assert.equal(status.updatedAt, "2026-06-02T00:00:00.000Z", "回退不刷新 updatedAt");
   assert.equal(status.consecutiveFallbacks, 3);
   assert.equal(status.lastSuccessfulRefreshAt, "2026-06-02T00:00:00.000Z");
-  assert.equal(payload.BEST_IPS_LATEST_VERSION, "BEST_IPS_OLD_NEW", "回退不新建版本键");
+  assert.equal(payload.BEST_IPS_LATEST_VERSION, "BEST_IPS_20260602T000000Z", "回退不新建版本键");
   assert.deepEqual(JSON.parse(payload.BEST_IPS_VERSION_INDEX), previousVersionIndex);
   assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), []);
   assert.equal(payload.BEST_IPS_20260603T000000Z, undefined);
@@ -130,7 +130,7 @@ test("P-01 复审: 旧池回退但旧 STATUS 无可解析成功时间戳时 upda
       remoteSources: [],
       previousBestIps,
       previousStatus,
-      previousVersionIndex: ["BEST_IPS_OLD_NEW"],
+      previousVersionIndex: ["BEST_IPS_20260602T000000Z"],
       previousTrend: [],
       checkOne: async () => null,
       downloadSpeedImpl: async () => null,

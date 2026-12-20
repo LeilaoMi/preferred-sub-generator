@@ -163,6 +163,16 @@ function buildVersionKey(now) {
   return `BEST_IPS_${now.toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z`;
 }
 
+// 版本索引里的合法键只有 buildVersionKey 产出的时间戳格式；索引被写坏（如 ["oops"]）
+// 时不得把垃圾值当有效版本键继续传播：回退轮会拿它当 LATEST_VERSION 并写出同名 KV 键
+function isValidVersionKey(key) {
+  if (typeof key !== "string") return false;
+  const m = /^BEST_IPS_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(key);
+  if (!m) return false;
+  const [, , month, day, hour, minute, second] = m;
+  return (+month >= 1 && +month <= 12 && +day >= 1 && +day <= 31 && +hour <= 23 && +minute <= 59 && +second <= 59);
+}
+
 // 回退轮的"上次成功时间"只能取旧 STATUS 里可解析的时间戳；都没有就留 null，
 // 不能拿本轮时间冒充成功（缺时间戳时旧池会被 /health 当成新鲜）（P-01 复审）
 function validTimestamp(value) {
@@ -176,7 +186,7 @@ function previousSuccessTimestamp(previousStatus) {
 }
 
 function buildVersionIndex(previousIndex, versionKey, versionRetention = DEFAULT_VERSION_RETENTION) {
-  const existing = Array.isArray(previousIndex) ? previousIndex.filter((key) => typeof key === "string") : [];
+  const existing = Array.isArray(previousIndex) ? previousIndex.filter(isValidVersionKey) : [];
   const versions = [versionKey, ...existing.filter((key) => key !== versionKey)];
   const keep = Number.isFinite(versionRetention) && versionRetention > 0 ? versionRetention : DEFAULT_VERSION_RETENTION;
   return {
@@ -373,7 +383,7 @@ export async function buildUpdatePayload({
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
   // 回退时不新建版本键：降级副本不冲刷历史版本（P-01）；有旧索引就沿用其最新键，
   // 没有有效旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
-  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter((key) => typeof key === "string" && key) : [];
+  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter(isValidVersionKey) : [];
   const versionKey = protectedByPrevious
     ? (previousVersions[0] || null)
     : buildVersionKey(now);

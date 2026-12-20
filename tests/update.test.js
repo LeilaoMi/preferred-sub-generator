@@ -374,7 +374,7 @@ test("build update payload keeps previous nodes when new result is too small", a
 });
 
 test("build update payload keeps version index bounded", async () => {
-  const previousVersionIndex = Array.from({ length: 31 }, (_, index) => `BEST_IPS_OLD_${String(index).padStart(2, "0")}`);
+  const previousVersionIndex = Array.from({ length: 31 }, (_, index) => `BEST_IPS_20260601T0000${String(index).padStart(2, "0")}Z`);
   const payload = await buildUpdatePayload({
     nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
     manualText: "1.1.1.1\n1.1.1.2\n1.1.1.3\n1.1.1.4\n1.1.1.5\n1.1.1.6\n1.1.1.7\n1.1.1.8\n1.1.1.9\n1.1.1.10\n1.1.1.11\n1.1.1.12\n1.1.1.13\n1.1.1.14\n1.1.1.15\n1.1.1.16\n1.1.1.17\n1.1.1.18\n1.1.1.19\n1.1.1.20",
@@ -389,7 +389,7 @@ test("build update payload keeps version index bounded", async () => {
   const expired = JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS);
   assert.equal(index.length, 30);
   assert.equal(index[0], "BEST_IPS_20260603T000000Z");
-  assert.deepEqual(expired, ["BEST_IPS_OLD_29", "BEST_IPS_OLD_30"]);
+  assert.deepEqual(expired, ["BEST_IPS_20260601T000029Z", "BEST_IPS_20260601T000030Z"]);
 });
 
 test("collect candidates records source health and rejects oversized source", async () => {  const result = await collectCandidatesWithHealth({
@@ -521,7 +521,7 @@ test("P0-2 parseCsv honors remarkColumn option", () => {
 });
 
 
-test("build update payload honors source max bytes and version retention options", async () => {  const previousVersionIndex = ["BEST_IPS_A", "BEST_IPS_B", "BEST_IPS_C"];
+test("build update payload honors source max bytes and version retention options", async () => {  const previousVersionIndex = ["BEST_IPS_20260601T000001Z", "BEST_IPS_20260601T000002Z", "BEST_IPS_20260601T000003Z"];
   const payload = await buildUpdatePayload({
     nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
     manualText: Array.from({ length: 20 }, (_, index) => `1.1.1.${index + 1}`).join("\n"),
@@ -539,7 +539,7 @@ test("build update payload honors source max bytes and version retention options
   assert.equal(sourceHealth.find((item) => item.name === "too-large").ok, false);
   assert.match(sourceHealth.find((item) => item.name === "too-large").error, /source too large/);
   assert.equal(JSON.parse(payload.BEST_IPS_VERSION_INDEX).length, 2);
-  assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), ["BEST_IPS_B", "BEST_IPS_C"]);
+  assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), ["BEST_IPS_20260601T000002Z", "BEST_IPS_20260601T000003Z"]);
 });
 
 test("read KV value returns text or null for missing key", async () => {
