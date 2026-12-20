@@ -28,7 +28,7 @@ function setupPost(code, ip) {
 
 const CODE = "correct-setup-code-9";
 
-// Cue 2109 已发行标记编码：行 at < -ISSUED_BASE 即已发行标记，内嵌数值为发行时刻。
+// Cue 2109/2127 已发行标记编码：行 at < -ISSUED_BASE 即已发行标记，内嵌数值为本请求 claim 时刻。
 const ISSUED_BASE = 4000000000000;
 const issuedCount = (fake) => fake._rows.filter((r) => r.at < -ISSUED_BASE).length;
 function expireIssuedMarkers(fake) {
@@ -923,6 +923,41 @@ async function waitMarkerHeld(hold, n) {
   assert.ok(hold.held() >= n, "the conditional marker insert should be held");
 }
 
+function holdFirstMarkerInsertThenThrow(fake) {
+  let releaseGate;
+  let heldCount = 0;
+  let consumed = false;
+  const gate = new Promise((resolve) => { releaseGate = resolve; });
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.includes("setup-issued-marker")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            if (!consumed) {
+              consumed = true;
+              heldCount += 1;
+              await gate;
+              throw new Error("marker insert transient boom");
+            }
+            return bound.run();
+          },
+          all: bound.all,
+        };
+      },
+    };
+  };
+  return {
+    release: () => releaseGate(),
+    held: () => heldCount,
+    restore: () => { fake.SPEED_DB.prepare = origPrepare; },
+  };
+}
+
 function setupPostToken(token) {
   return new Request("https://example.com/api/admin-setup", {
     method: "POST",
@@ -982,17 +1017,17 @@ test("P-12 cue2109 blocker1 variant: both paused at the marker insert — exactl
     Date.now = () => t0 + 16 * 60 * 1000;
     promiseB = isoB.handleAdminSetupPost(setupPostToken("winner-b-token-2109"), env);
     await waitMarkerHeld(hold, 2);
-    // Release order decides the single winner; the permanent-exists gate in the
-    // conditional marker insert is what stops the second insert. (A's own claim-TTL
-    // bind is frozen at handler start, so expiry alone cannot pick the loser here.)
+    // Cue 2127 actual-time TTL: the D1 statement judges claim freshness with its own
+    // clock at execution, so releasing A first no longer lets its expired claim win.
+    // A is refused while B is in flight (409) and never writes a token; B then wins.
     hold.release(0);
     const resA = await promiseA;
-    assert.equal(resA.status, 200, "A, released first, is the single winner");
-    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("paused-a-token-2109"));
+    assert.equal(resA.status, 409, "expired A loses while B is in flight instead of winning on release order");
+    assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "A wrote no token");
     hold.release(1);
     const resB = await promiseB;
-    assert.equal(resB.status, 403, "B loses at the marker gate: a permanent marker already stands");
-    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("paused-a-token-2109"), "B never overwrites A's token");
+    assert.equal(resB.status, 200, "B, whose claim is still fresh at execution, is the single winner");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("winner-b-token-2109"), "B's token stands and is never overwritten");
     assert.equal(issuedCount(fake), 1, "exactly one marker row exists");
   } finally {
     hold.release(0);
@@ -1065,6 +1100,67 @@ test("P-12 cue2109 interruption: a marker left by a worker that died before writ
   expireIssuedMarkers(fake);
   const retry = await handleAdminSetupPost(setupPost(CODE), env);
   assert.equal(retry.status, 200, "past the grace with no KV token the interrupted issuance recovers");
+  assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
+  assert.equal(issuedCount(fake), 1);
+});
+
+
+test("P-12 cue2127 blocker1: paused A insert throws after B issued — reread must not claim B marker as its own", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-2127-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-2127-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const realNow = Date.now;
+  const t0 = realNow();
+  Date.now = () => t0;
+  const hold = holdFirstMarkerInsertThenThrow(fake);
+  try {
+    const promiseA = isoA.handleAdminSetupPost(setupPostToken("stale-a-token-2127"), env);
+    await waitMarkerHeld(hold, 1);
+    Date.now = () => t0 + 16 * 60 * 1000;
+    const resB = await isoB.handleAdminSetupPost(setupPostToken("winner-b-token-2127"), env);
+    assert.equal(resB.status, 200, "B takes over after A's claim TTL and issues first");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("winner-b-token-2127"));
+    hold.release();
+    const resA = await promiseA;
+    assert.equal(resA.status, 403, "A's INSERT error reread sees B marker but must refuse, not confirm its own");
+    assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("winner-b-token-2127"), "A never overwrites B token");
+    assert.equal(issuedCount(fake), 1, "exactly one issued marker row exists");
+  } finally {
+    hold.release();
+    hold.restore();
+    Date.now = realNow;
+  }
+});
+
+test("P-12 cue2127 blocker2: paused A alone past claim TTL at actual marker execution must not issue", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-2127-alone-a");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  const realNow = Date.now;
+  const t0 = realNow();
+  Date.now = () => t0;
+  const hold = holdMarkerInserts(fake, 1);
+  try {
+    const promiseA = isoA.handleAdminSetupPost(setupPostToken("paused-alone-token-2127"), env);
+    await waitMarkerHeld(hold, 1);
+    Date.now = () => t0 + 16 * 60 * 1000;
+    hold.release(0);
+    const resA = await promiseA;
+    assert.equal(resA.status, 503, "expired claim at actual marker execution fails closed for retry, never issues");
+    assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token was written for the paused expired request");
+    assert.equal(issuedCount(fake), 0, "no marker was persisted for the paused expired request");
+  } finally {
+    hold.release(0);
+    hold.restore();
+    Date.now = realNow;
+  }
+  const retry = await handleAdminSetupPost(setupPost(CODE), env);
+  assert.equal(retry.status, 200, "the same setup code can claim afresh and issue once the paused request has failed closed");
   assert.equal(kv._data.get(KV_ADMIN_TOKEN_KEY), await sha256Hex("this-is-a-long-test-token"));
   assert.equal(issuedCount(fake), 1);
 });

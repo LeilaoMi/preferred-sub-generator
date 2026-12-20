@@ -73,9 +73,17 @@ export function createSetupD1({ throwOnRead = false } = {}) {
           async run() {
             if (sql.startsWith("INSERT INTO setup_failures")) {
               if (sql.includes("setup-issued-marker")) {
-                // Cue 2109 条件已发行标记：args=[encodedIssuedAt, claimAt, claimCeiling, -BASE, windowStart, maxFailures]
-                // 本次 claim 行必须仍在且仍在 TTL 内、场上无任何已发行标记行（at < -BASE）、窗口失败 <max 才落标记行。
-                const claimFresh = rows.some((r) => r.at === args[1] && r.at < args[2]);
+                // Cue 2127 条件已发行标记：args=[encodedIssuedAt, claimAt, claimTtlMs, -BASE, windowStart, maxFailures]
+                // TTL 按语句执行瞬间的服务端时钟判定（真实 SQL 用 julianday('now')，见 admin-setup.js），
+                // 这里在 bound.run() 真正执行时取 Date.now() 镜像服务端时钟：包装层在执行前停顿、时钟推进
+                // 多久就过期多久，与客户端 bind 冻结值无关。本次 claim 行必须仍在且仍在 TTL 内、场上无任何
+                // 已发行标记行（at < -BASE）、窗口失败 <max 才落标记行。
+                const serverNow = Date.now();
+                // 按真实 SQL 形态选口径镜像：含 julianday('now') 时在执行瞬间用服务端时钟判 TTL；
+                // 若 SQL 被变异回客户端 bind 的 ceiling 形态，假件随之按旧口径执行，好让回归杀死该变异。
+                const claimFresh = sql.includes("julianday('now')")
+                  ? rows.some((r) => r.at === args[1] && r.at + serverNow < args[2])
+                  : rows.some((r) => r.at === args[1] && r.at < args[2]);
                 const markerExists = rows.some((r) => r.at < args[3]);
                 const failures = rows.filter((r) => r.at > args[4] && r.at > 0).length;
                 if (!claimFresh || markerExists || failures >= args[5]) return { success: true, meta: { changes: 0 } };

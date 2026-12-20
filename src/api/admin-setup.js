@@ -31,7 +31,7 @@ function setupCodeOk(env, candidate) {
 // 不计失败数）：锁已成立时占位落不进、直接 429 且不落 token。单语句在 D1/SQLite 内原子
 // 执行，「判失败数 <5」与「本行落库」不可分割，跨 isolate 并发也不丢数。
 // Cue 2030：正确码 claim 还须独占——条件插入同时要求不存在在途 claim 与已发行标记
-// （带发行时刻编码的永久行），两个正确请求并发至多一个 claim 落库；胜者写 token 成功后把 claim
+// （带本请求 claim 时刻编码的永久行），两个正确请求并发至多一个 claim 落库；胜者写 token 成功后把 claim
 // 转成已发行标记，败者不会在 KV 最终一致窗口内读不到新 token 时再发行一遍并覆盖。
 // Cue 1946 复核收口：未绑 D1 时不再回退 KV 计数——KV 是最终一致的、没有全局原子锁，
 // 靠它无法承诺「错码不超过 5 次」的硬保证，所以没绑 SPEED_DB 的部署直接拒绝网页设置
@@ -44,11 +44,13 @@ const SETUP_LOCK_MS = 15 * 60 * 1000;
 // TTL 这么久，不会把网页设置永久锁住；独立的永久已发行标记行在写 token 前
 // 先落库（Cue 2054），不受 TTL 约束（超宽限且 KV 无 token 时可恢复删除，见 SETUP_ISSUED_RECOVERY_MS），写 token 成功后再删本次 claim 负行。
 const SETUP_CLAIM_TTL_MS = 15 * 60 * 1000;
-// 已发行标记编码：标记行 at = -(SETUP_ISSUED_BASE + 发行时刻ms)，BASE 大于任何 epoch 毫秒，
-// claim 负行（-now）永远落不进标记取值范围，两类行可由值域区分。标记带时刻是为恢复留口：
-// 发行中断（标记已落、KV token 未写成）或撤标记终极失败后，标记超过恢复宽限且 KV 仍无
-// token 时，同码重试可条件删除旧标记重新发行；宽限内（1 小时，远大于 KV 传播窗口）即使
-// 本 PoP 读不到新 token 也绝不重发。
+// 已发行标记编码：标记行 at = -(SETUP_ISSUED_BASE + 本请求 claim 时刻ms) = claimAt - BASE。
+// 用 claim 时刻而非判定时刻派生标记值，是让 INSERT 结果未知时的回读只认本请求值：竞争者
+// 必须等本 claim 过期后才能落自己的 claim，其 claim 时刻至少晚一个 TTL，派生标记值必不相同
+// （Cue 2127）。BASE 大于任何 epoch 毫秒，claim 负行（-now）永远落不进标记取值范围，两类行
+// 可由值域区分。恢复宽限自 claim 时刻起算；标记至多在 claim 后一个 TTL 内落库，所以实际恢复
+// 等待是 45–60 分钟，仍远大于 KV 传播窗口：发行中断（标记已落、KV token 未写成）或撤标记
+// 终极失败后，标记超过恢复宽限且 KV 仍无 token 时，同码重试可条件删除旧标记重新发行。
 const SETUP_ISSUED_BASE = 4000000000000;
 const SETUP_ISSUED_RECOVERY_MS = 60 * 60 * 1000;
 
@@ -121,7 +123,7 @@ async function d1RecordSetupFailure(env, now) {
 
 // 正确码 claim 的条件插入（发 token 线性化链第一环）：与错误落行同为单语句原子门控，
 // 在「窗口内失败 <5」之外还要求不存在在途 claim（负值 at 行未过期、且不在已发行标记值域内）
-// 和宽限内已发行标记（at < -BASE 且发行时刻距今 < 宽限）。过期超过宽限的旧标记不挡 claim——
+// 和宽限内已发行标记（at < -BASE 且内嵌 claim 时刻距今 < 宽限）。过期超过宽限的旧标记不挡 claim——
 // 其条件删除在 claim 落库后、标记插入前执行（见 d1DeleteExpiredIssuedMarkers）。
 // 两个正确请求并发时至多一条 claim 落库；败者按 diagnostics 分流：已发行回 403、
 // 在途回 409、失败锁回 429（见 handleAdminSetupPost）。胜者在写 KV 的途中 claim 负行仍在
@@ -129,7 +131,7 @@ async function d1RecordSetupFailure(env, now) {
 // 败者 PoP 时读到「未设置」再成功一遍并覆盖胜者的 token。
 async function d1ConditionalClaim(env, now) {
   // 在途 claim 判定：负行 at=-t0 在 now-t0 < TTL 时仍在途，即 at < -(now-TTL) = TTL-now。
-  // 已发行标记判定：at < -BASE 且发行时刻（-at-BASE）距今 < 宽限，即 at < -(BASE+now-宽限)。
+  // 已发行标记判定：at < -BASE 且内嵌 claim 时刻（-at-BASE）距今 < 宽限，即 at < -(BASE+now-宽限)。
   const result = await env.SPEED_DB.prepare(
     "INSERT INTO setup_failures(at) SELECT ? /*setup-claim*/ WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ? AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < ? AND at < ?) AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < 0 AND at > ? AND at < ?)",
   ).bind(-now, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES, -SETUP_ISSUED_BASE, -(SETUP_ISSUED_BASE + now - SETUP_ISSUED_RECOVERY_MS), -SETUP_ISSUED_BASE, SETUP_CLAIM_TTL_MS - now).run();
@@ -147,7 +149,7 @@ async function d1SetupClaimState(env, now) {
     throw setupAttemptsUnavailable(error);
   }
   const times = (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v));
-  // 已发行标记行（at < -BASE，发行时刻 = -at-BASE）：宽限内报已发行，超宽限置 expiredIssued
+  // 已发行标记行（at < -BASE，内嵌 claim 时刻 = -at-BASE）：宽限内报已发行，超宽限置 expiredIssued
   // 供恢复路径识别（handler 只在 KV 无 token 时走到这里，见 d1DeleteExpiredIssuedMarkers）。
   const issuedMarks = times.filter((at) => at < -SETUP_ISSUED_BASE);
   const freshIssued = issuedMarks.some((at) => now - (-at - SETUP_ISSUED_BASE) < SETUP_ISSUED_RECOVERY_MS);
@@ -175,81 +177,94 @@ async function d1ReleaseClaimBestEffort(env, claimAt) {
   }
 }
 
-// 已发行标记的落库状态回读（Cue 2054 三态）：读故障与「不存在」必须分开——旧实现把回读
-// 抛错当不存在，UPDATE 已提交标记却回滚 KV 留下永久锁（阻塞 2）。这里抛错回 "unknown"，
-// 由调用方按「状态未知」处置（撤标记后回 503），绝不当作没落。
-async function d1IssuedMarkerState(env) {
+// 已发行标记的落库状态回读（Cue 2054 三态 + Cue 2127 精确认领）：读故障与「不存在」必须
+// 分开——旧实现把回读抛错当不存在，UPDATE 已提交标记却回滚 KV 留下永久锁（阻塞 2）。这里
+// 抛错回 "unknown"，由调用方按「状态未知」处置（撤标记后回 503），绝不当作没落。INSERT 抛错
+// 后只认本请求 claim 派生的 encodedIssuedAt 精确值："own" 才是自己提交，"other"（场上是竞争者
+// 的标记）绝不当作自己已落。
+async function d1IssuedMarkerState(env, encodedIssuedAt) {
   try {
     await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
     const rows = await env.SPEED_DB.prepare("SELECT at FROM setup_failures WHERE at <= 0 ORDER BY at DESC").bind().all();
     const times = (rows?.results || []).map((row) => Number(row?.at)).filter((v) => Number.isFinite(v));
-    return times.some((at) => at < -SETUP_ISSUED_BASE) ? "issued" : "absent";
+    if (times.includes(encodedIssuedAt)) return "own";
+    return times.some((at) => at < -SETUP_ISSUED_BASE) ? "other" : "absent";
   } catch {
     return "unknown";
   }
 }
 
 // 条件已发行标记插入（发 token 线性化点，替代旧条件清表门控）：单语句同时要求本次 claim 行
-// 仍在且仍在 TTL 内（旧实现只查行存在，claim 过期后被另一请求接管、旧请求恢复时仍能再插
-// 一条标记双发覆盖，Cue 2109）、场上不存在任何已发行标记行（at < -BASE，含过期未删的）、
-// 窗口内正失败行 <5（第 5 次错误已在此前落库的正确码在此被拒，changes=0）。标记行与 claim
-// 负行并存，写 token 成功后才删 claim 负行——在途期间另一个正确请求仍被 claim 挡在 409。
+// 仍在且仍在 TTL 内、场上不存在任何已发行标记行（at < -BASE，含过期未删的）、窗口内正失败行
+// <5（第 5 次错误已在此前落库的正确码在此被拒，changes=0）。TTL 用 D1 在语句执行瞬间求值的
+// julianday('now') 判定（at + serverNowMs < TTL ⇔ serverNowMs - claim时刻 < TTL），不用客户端
+// bind 的冻结时刻：请求在途停顿多久，执行时就按多久算，旧实现「只查行存在、停顿后仍能再插」
+// （Cue 2109）与「handler 冻结 now 传到判定、单独恢复仍发行」（Cue 2127）的洞都堵在语句里。
+// 失败窗口下界仍用调用方每尝试现取的 now：停顿只会让下界偏早、计数偏保守，拒绝后重试现取。
+// 标记行与 claim 负行并存，写 token 成功后才删 claim 负行——在途期间另一个正确请求仍被 claim 挡在 409。
 async function d1ConditionalMarkerInsert(env, claimAt, encodedIssuedAt, now) {
   const result = await env.SPEED_DB.prepare(
-    "INSERT INTO setup_failures(at) SELECT ? /*setup-issued-marker*/ WHERE EXISTS (SELECT 1 FROM setup_failures WHERE at = ? AND at < ?) AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < ?) AND (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?",
-  ).bind(encodedIssuedAt, claimAt, SETUP_CLAIM_TTL_MS - now, -SETUP_ISSUED_BASE, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).run();
+    "INSERT INTO setup_failures(at) SELECT ? /*setup-issued-marker*/ WHERE EXISTS (SELECT 1 FROM setup_failures WHERE at = ? AND at + CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER) < ?) AND NOT EXISTS (SELECT 1 FROM setup_failures WHERE at < ?) AND (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?",
+  ).bind(encodedIssuedAt, claimAt, SETUP_CLAIM_TTL_MS, -SETUP_ISSUED_BASE, now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES).run();
   return Number(result?.meta?.changes || 0);
 }
 
-// 标记落库（Cue 2054）：在写任何 KV token 之前执行并确认，这是「回 200 必有永久标记」的
-// 顺序保证——标记落不进时 token 从未存在，不需要旧路径那种写后回滚删除（双故障下删不掉
-// 就留一个谁也拿不到明文的 token、claim 到期后还会被覆盖，阻塞 1）。
+// 标记落库（Cue 2054 + Cue 2127）：在写任何 KV token 之前执行并确认，这是「回 200 必有永久
+// 标记」的顺序保证——标记落不进时 token 从未存在，不需要旧路径那种写后回滚删除（双故障下
+// 删不掉就留一个谁也拿不到明文的 token、claim 到期后还会被覆盖，阻塞 1）。标记值由本请求
+// claim 派生（claimAt - BASE），回读认领只认这个精确值。
 // - 条件插入 run() 回 changes≥1：语句已在 D1 内提交，标记确定存在，直接确认，不再回读
 //   （回读持续抛错也不再误判成未落，阻塞 2）；
-// - changes=0：回读锁定状态区分（已锁定→refused；回读出错保守→refused；未锁定→重试）；
-// - run() 抛错（可能已提交）：三态回读认领——已落→confirmed，未落→重试，读不懂→"unknown"，
-//   由调用方撤掉可能已落的标记行并释放 claim 回 503（可同码重试，不断 brick）。
-async function d1PersistIssuedMarker(env, claimAt, encodedIssuedAt, now) {
+// - changes=0：以语句执行返回后现取的时刻回读锁定状态归因（已锁定/已发行/在途→refused；
+//   回读出错保守→refused；未锁定→重试）；
+// - run() 抛错（结果未知）：精确回读认领——本值标记在场→confirmed，确是自己的提交；场上只有
+//   竞争者的标记（other）→refused，绝不认领成自己的（Cue 2127 阻塞 1：旧实现只查「有无任意
+//   标记」，B 已发行时 A 的瞬态错误会误认 B 的标记并覆写 token）；无标记→重试；读不懂→
+//   "unknown"，由调用方按本值撤掉可能已落的标记行并释放 claim 回 503（可同码重试，不断 brick）。
+async function d1PersistIssuedMarker(env, claimAt) {
+  const encodedIssuedAt = claimAt - SETUP_ISSUED_BASE;
   try {
     await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   } catch {
-    return "unavailable";
+    return { state: "unavailable", encodedIssuedAt };
   }
   for (let attempt = 0; attempt < 3; attempt += 1) {
     let changes = null;
     try {
-      changes = await d1ConditionalMarkerInsert(env, claimAt, encodedIssuedAt, now);
+      changes = await d1ConditionalMarkerInsert(env, claimAt, encodedIssuedAt, Date.now());
     } catch (error) {
       console.warn(`setup issuance marker insert failed: ${error?.message || error}`);
     }
-    if (changes !== null && changes > 0) return "confirmed";
+    if (changes !== null && changes > 0) return { state: "confirmed", encodedIssuedAt };
     if (changes === 0) {
       // 门控拒绝的归因：已被胜者发行/另一请求在途/旧标记未删干净时立刻 refused 交回 handler
-      // 分流（403/409/503），不再空重试；诊断读本身抛错同样保守 refused。
+      // 分流（403/409/503），不再空重试；诊断时刻取执行返回后的现在，不是 handler 冻结值。
+      const diagnosticNow = Date.now();
       try {
-        const claimState = await d1SetupClaimState(env, now);
-        if (claimState.state !== "none" || claimState.expiredIssued) return "refused";
+        const claimState = await d1SetupClaimState(env, diagnosticNow);
+        if (claimState.state !== "none" || claimState.expiredIssued) return { state: "refused", encodedIssuedAt };
       } catch {
-        return "refused";
+        return { state: "refused", encodedIssuedAt };
       }
       let blockedUntil;
       try {
-        blockedUntil = await d1SetupBlockedUntil(env, now);
+        blockedUntil = await d1SetupBlockedUntil(env, diagnosticNow);
       } catch {
-        return "refused";
+        return { state: "refused", encodedIssuedAt };
       }
-      if (blockedUntil > now) return "refused";
+      if (blockedUntil > diagnosticNow) return { state: "refused", encodedIssuedAt };
       continue;
     }
-    const state = await d1IssuedMarkerState(env);
-    if (state === "issued") return "confirmed";
-    if (state === "unknown") return "unknown";
+    const state = await d1IssuedMarkerState(env, encodedIssuedAt);
+    if (state === "own") return { state: "confirmed", encodedIssuedAt };
+    if (state === "other") return { state: "refused", encodedIssuedAt };
+    if (state === "unknown") return { state: "unknown", encodedIssuedAt };
   }
-  return "unavailable";
+  return { state: "unavailable", encodedIssuedAt };
 }
 
 // 撤销本次已发行标记行（按本次编码值精确删除）：写 token 终极失败、标记状态未知时调用，
-// 至多重试 3 次。删不成也不再是永久锁：标记带发行时刻，超宽限后恢复路径会条件删除它
+// 至多重试 3 次。删不成也不再是永久锁：标记带 claim 时刻，超宽限后恢复路径会条件删除它
 // （见 d1DeleteExpiredIssuedMarkers；handler 只在 KV 无 token 时走到恢复，宽限远大于 KV
 // 传播窗口，已发行 token 不会被陈旧读误伤）。claim 独占保证场上没有别人的标记行。
 async function d1RevertIssuedMarkerBestEffort(env, encodedIssuedAt) {
@@ -412,17 +427,18 @@ export async function handleAdminSetupPost(request, env) {
     // 条件已发行标记落库（线性化点）→ 写 token → 成功后删 claim 行并清理失败行。标记确认前
     // 绝不写 KV token、失败行也还没删：标记落不进时 token 从未存在（无写后回滚删除路径）；
     // 写 token 失败时失败行原样保留、撤标记即可同码重试（无快照恢复插入）。撤标记再失败时
-    // 标记带发行时刻，超宽限后恢复路径补删，不再是无 token 永久锁（Cue 2109）。
-    await d1DeleteExpiredIssuedMarkers(env, now);
-    const issuedMarkerAt = -(SETUP_ISSUED_BASE + now);
-    const marker = await d1PersistIssuedMarker(env, claim.claimAt, issuedMarkerAt, now);
-    if (marker === "refused") {
+    // 标记带 claim 时刻，超宽限后恢复路径补删，不再是无 token 永久锁（Cue 2109）。
+    await d1DeleteExpiredIssuedMarkers(env, Date.now());
+    const marker = await d1PersistIssuedMarker(env, claim.claimAt);
+    const issuedMarkerAt = marker.encodedIssuedAt;
+    if (marker.state === "refused") {
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
       // 门控拒绝后重新诊断：胜者已发行回 403、另一请求在途回 409、旧标记超宽限但删除没成
       // 回 503（下次重试再走恢复删除）；其余按失败锁回 429，诊断/回读抛错保守回 429。
       let claimState = null;
+      const diagnosticNow = Date.now();
       try {
-        claimState = await d1SetupClaimState(env, now);
+        claimState = await d1SetupClaimState(env, diagnosticNow);
       } catch {
         claimState = null;
       }
@@ -438,21 +454,21 @@ export async function handleAdminSetupPost(request, env) {
       }
       let retryAfter = Math.ceil(SETUP_LOCK_MS / 1000);
       try {
-        const blockedUntil = await d1SetupBlockedUntil(env, now);
-        if (blockedUntil > now) retryAfter = Math.ceil((blockedUntil - now) / 1000);
+        const blockedUntil = await d1SetupBlockedUntil(env, diagnosticNow);
+        if (blockedUntil > diagnosticNow) retryAfter = Math.ceil((blockedUntil - diagnosticNow) / 1000);
       } catch {
         // 回读出错保守按整段锁时长回 429（Cue 2008 口径不变）。
       }
       return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
     }
-    if (marker === "unknown") {
+    if (marker.state === "unknown") {
       // 标记到底落没落读确认不了：撤掉可能已落的标记行再释放 claim，回 503 可同码重试。
-      // 撤标记再失败也不再永久锁：标记带发行时刻，超宽限后恢复路径补删（KV 此时无 token）。
+      // 撤标记再失败也不再永久锁：标记带 claim 时刻，超宽限后恢复路径补删（KV 此时无 token）。
       await d1RevertIssuedMarkerBestEffort(env, issuedMarkerAt);
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
       throw setupAttemptsUnavailable(new Error("setup issuance marker state unknown"));
     }
-    if (marker !== "confirmed") {
+    if (marker.state !== "confirmed") {
       await d1RevertIssuedMarkerBestEffort(env, issuedMarkerAt);
       await d1ReleaseClaimBestEffort(env, claim.claimAt);
       throw setupAttemptsUnavailable(new Error("setup issuance marker unavailable"));
@@ -480,7 +496,7 @@ export async function handleAdminSetupPost(request, env) {
     // 窗口内失败行。清理再失败只告警——标记与 token 都已成立，留待 prune，不回滚成功。
     await d1ReleaseClaimBestEffort(env, claim.claimAt);
     try {
-      await d1ClearSetupAttempts(env, now);
+      await d1ClearSetupAttempts(env, Date.now());
     } catch (error) {
       console.warn(`setup failures cleanup after issuance failed: ${error?.message || error}`);
     }
