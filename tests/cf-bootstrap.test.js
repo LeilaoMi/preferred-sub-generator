@@ -96,3 +96,28 @@ test("ensureHashSalt：回读到并发预置的另一把可用盐时采纳（不
   assert.equal(out.confirmed, true);
   assert.equal(out.adopted, true);
 });
+
+test("ensureHashSalt：两个并发 bootstrap 都先读到空、后写者胜出时双读确认收敛到同一把盐", async () => {
+  let stored = "";
+  let putsArrived = 0;
+  let releasePuts;
+  const putGate = new Promise((resolve) => { releasePuts = resolve; });
+  const fetchImpl = async (url, opts = {}) => {
+    if (opts.method === "PUT") {
+      putsArrived += 1;
+      if (putsArrived === 2) releasePuts();
+      await putGate;
+      stored = opts.body;
+      return new Response("", { status: 200 });
+    }
+    return stored ? new Response(stored, { status: 200 }) : new Response("", { status: 404 });
+  };
+  const args = { account: "a".repeat(32), token: "t", kvId: "b".repeat(32), fetchImpl };
+  const [one, two] = await Promise.all([ensureHashSalt(args), ensureHashSalt(args)]);
+  assert.equal(one.provisioned, true);
+  assert.equal(two.provisioned, true);
+  assert.equal(one.confirmed, true, "both concurrent bootstraps confirm the settled salt");
+  assert.equal(two.confirmed, true);
+  assert.equal([one, two].filter((r) => r.adopted).length, 1, "exactly the loser adopts the winner salt; the winner keeps its own");
+  assert.ok(stored.length >= 16, "the shared KV holds one settled salt both observed twice");
+});

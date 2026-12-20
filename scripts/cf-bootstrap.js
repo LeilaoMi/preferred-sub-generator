@@ -82,12 +82,25 @@ export async function ensureHashSalt({ account, token, kvId, fetchImpl = fetch }
   if (!put.ok) throw new Error(`写 KV 哈希盐失败 ${put.status}`);
   // 回读确认（KV 传播后应读到刚写入的值）；读不到时明确标记未确认，调用方告警——
   // 运行时 feedback 会在无共享盐时拒绝（503），不会拿未确认的盐落库。
-  for (let i = 0; i < 3; i += 1) {
+  // 必须连续两次回读一致才算确认：单次回读可能撞在另一并发写覆盖的窗口里读到中间值，
+  // 双读一致才说明该值已在 KV 稳定（后写者胜出时采纳其盐，adopted）。
+  let candidate = "";
+  let candidateReads = 0;
+  for (let i = 0; i < 4; i += 1) {
     const current = await read();
-    if (current === generated) return { provisioned: true, created: true, confirmed: true };
-    // 并发预置时后写者胜出：回读到的是另一把可用盐就采纳它（KV 现值唯一，运行侧以现值为准），
-    // 不再拿「不是我写的那把」当未确认误报——仍在写者之间可能短暂双盐的窗口由运行侧短 TTL 回读收敛。
-    if (current.length >= 16) return { provisioned: true, created: true, confirmed: true, adopted: true };
+    if (current.length >= 16) {
+      candidateReads = current === candidate ? candidateReads + 1 : 1;
+      candidate = current;
+      if (candidateReads >= 2) {
+        return current === generated
+          ? { provisioned: true, created: true, confirmed: true }
+          : { provisioned: true, created: true, confirmed: true, adopted: true };
+      }
+    } else {
+      candidate = "";
+      candidateReads = 0;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
   }
   return { provisioned: false, created: true, confirmed: false };
 }

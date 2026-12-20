@@ -24,7 +24,7 @@ function setupCodeOk(env, candidate) {
   return diff === 0;
 }
 
-// P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。15 分钟窗口内错 5 次锁 15 分钟，
+// P-12: 单 isolate 内存限流挡不住跨 isolate 爆破 SETUP_CODE。15 分钟窗口内错满 5 次锁定（锁至窗口内最早一行失败时间 + 锁时长），
 // 计数后端两档：绑了 SPEED_DB（D1）时用 setup_failures 追加行 + 单语句条件 INSERT 门控——
 // 错误尝试只有窗口内失败行 <5 时才落行（第 5 行落库即锁定），正确码发 token 前也须先以条件
 // INSERT 占位（负值 at 行，不计失败数）：锁已成立时占位落不进、直接 429 且不落 token。
@@ -197,7 +197,7 @@ async function clearSetupAttempts(env) {
 
 // ---- P-12 all 单：D1 原子计数档（绑 SPEED_DB 时优先）----
 // setup_failures 只追加不覆盖。锁定判定＝窗口内最近 5 条失败行里最老一行的时间 + 锁时长
-// （第 5 次错误的时刻起锁）。追加必须用单语句条件 INSERT 门控（见 d1ConditionalAppend）：
+// （锁至窗口内最早一行失败时间 + 锁时长，不是第 5 次错误时刻起锁）。追加必须用单语句条件 INSERT 门控（见 d1ConditionalAppend）：
 // 「先 SELECT 判 <5、再单独 INSERT」在跨 isolate 并发下不是原子的——两个 isolate 都读到 4 条时
 // 可双双继续（错码多放一次、正确码在锁成立后仍落 token），复审（Cue）已在受控 mock 中复现。
 // 条件语句把判定与落行压进同一语句原子完成，后到者必然看到先落库的行。
@@ -271,10 +271,16 @@ async function d1ClaimCorrectAttempt(env, now) {
   return { claimed: false, blockedUntil: blockedUntil > now ? blockedUntil : now + 1000 };
 }
 
-async function d1ClearSetupAttempts(env) {
+async function d1ClearSetupAttempts(env, now) {
   await ensureD1Schema(env.SPEED_DB, SETUP_D1_SCHEMA, setupD1Ensured);
   try {
-    await env.SPEED_DB.prepare("DELETE FROM setup_failures").run();
+    // 条件清表：单语句内复查窗口内正失败数，满 5 条（锁已在 claim 与清表之间成立）时删 0 行，
+    // 调用方据 changes===0 回读锁定判定并回 429，不落 token——无条件 DELETE 会吞掉并发落入的第 5 条。
+    const result = await env.SPEED_DB
+      .prepare("DELETE FROM setup_failures WHERE (SELECT COUNT(*) FROM setup_failures WHERE at > ? AND at > 0) < ?")
+      .bind(now - SETUP_WINDOW_MS, SETUP_MAX_FAILURES)
+      .run();
+    return result?.meta?.changes ?? 0;
   } catch (error) {
     throw setupAttemptsUnavailable(error);
   }
@@ -383,7 +389,14 @@ export async function handleAdminSetupPost(request, env) {
           const retryAfter = Math.ceil((claim.blockedUntil - now) / 1000);
           return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
         }
-        await d1ClearSetupAttempts(env);
+        const cleared = await d1ClearSetupAttempts(env, now);
+        if (cleared === 0) {
+          const blockedNow = await d1SetupBlockedUntil(env, now);
+          if (blockedNow > now) {
+            const retryAfter = Math.ceil((blockedNow - now) / 1000);
+            return jsonResponse({ error: `设置码错误次数过多，请在 ${retryAfter}s 后重试` }, 429);
+          }
+        }
       } else {
         await clearSetupAttemptLog(env);
         await writeSetupAttempts(env, { failures: 0, windowStart: now, blockedUntil: 0 });

@@ -58,6 +58,13 @@ function createSetupD1({ throwOnRead = false } = {}) {
               rows.push({ at: args[0] });
               return { success: true, meta: { changes: 1 } };
             }
+            if (sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) {
+              const inWindow = rows.filter((r) => r.at > args[0] && r.at > 0).length;
+              if (inWindow >= args[1]) return { success: true, meta: { changes: 0 } };
+              const deleted = rows.length;
+              rows.length = 0;
+              return { success: true, meta: { changes: deleted } };
+            }
             if (sql.startsWith("DELETE FROM setup_failures WHERE")) {
               const twoSided = sql.includes("(at > 0 AND at < ?)");
               for (let i = rows.length - 1; i >= 0; i -= 1) {
@@ -200,6 +207,44 @@ test("M40-05: speedtest handler returns 503 when the D1 INSERT throws after salt
   assert.equal(parsed.ok, false);
   assert.notEqual(parsed.storage, "d1", "a failed insert must never claim storage=d1");
   assert.equal(insertAttempts, 1, "the insert was actually attempted exactly once");
+});
+
+test("M40-05 prune: speedtest handler returns 503 when the capacity prune DELETE throws (handler-level)", async () => {
+  resetRateLimit();
+  let pruneAttempts = 0;
+  const db = {
+    prepare(sql) {
+      return {
+        bind: () => ({
+          async run() {
+            // 表已满：守卫插入 0 行，触发批量修剪路径
+            if (sql.startsWith("INSERT INTO speed_feedback")) return { success: true, meta: { changes: 0 } };
+            throw new Error(`Unexpected bound run: ${sql}`);
+          },
+          async all() { return { results: [] }; },
+        }),
+        async run() {
+          if (sql.startsWith("CREATE ")) return { success: true };
+          if (sql.includes("ORDER BY id ASC LIMIT")) {
+            pruneAttempts += 1;
+            throw new Error("d1 prune boom");
+          }
+          throw new Error(`Unexpected unbound run: ${sql}`);
+        },
+      };
+    },
+  };
+  const env = { SPEED_DB: db, IP_HASH_SALT: "test-salt-0123456789abcdef" };
+  const res = await handleSpeedtestFeedbackPost(new Request("https://example.com/api/speedtest-feedback", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "cf-connecting-ip": "203.0.113.241" },
+    body: JSON.stringify({ speedMbps: 10, colo: "SIN" }),
+  }), env);
+  assert.equal(res.status, 503, "prune failure must surface as 503, not a fake d1 success");
+  const parsed = await res.json();
+  assert.equal(parsed.ok, false);
+  assert.notEqual(parsed.storage, "d1", "a failed prune must never claim storage=d1");
+  assert.equal(pruneAttempts, 1, "the prune was actually attempted exactly once");
 });
 
 test("P-09 all: public cache key whitelists handler-read params; junk params cannot mint new cache entries", () => {
@@ -381,6 +426,59 @@ test("P-12 r4: correct code holding a stale pre-lock snapshot is refused at the 
   assert.equal(fake._rows.filter((r) => r.at > 0).length, 5);
 });
 
+test("P-12 r4b: 5th wrong code landing between correct-code claim and clear blocks token issuance (conditional clear)", async () => {
+  resetRateLimit();
+  const isoA = await import("../src/api/admin-setup.js?all=d1-clear-a");
+  const isoB = await import("../src/api/admin-setup.js?all=d1-clear-b");
+  const kv = createMapKv();
+  const fake = createSetupD1();
+  const env = { SUB_KV: kv, SPEED_DB: fake.SPEED_DB, SETUP_CODE: CODE };
+  for (let i = 0; i < 4; i += 1) {
+    assert.equal((await isoA.handleAdminSetupPost(setupPost("wrong-code"), env)).status, 403);
+  }
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 4);
+  // 拦下正确码请求的那次条件清表 DELETE：占位已落、清表未执行时放第 5 条错误落行，再放行清表。
+  let releaseClear;
+  let clearHeld = false;
+  let consumed = false;
+  const hold = new Promise((resolve) => { releaseClear = resolve; });
+  const origPrepare = fake.SPEED_DB.prepare.bind(fake.SPEED_DB);
+  fake.SPEED_DB.prepare = (sql) => {
+    const stmt = origPrepare(sql);
+    if (!sql.startsWith("DELETE FROM setup_failures WHERE (SELECT COUNT(*)")) return stmt;
+    return {
+      run: stmt.run,
+      bind: (...args) => {
+        const bound = stmt.bind(...args);
+        return {
+          run: async () => {
+            if (!consumed) {
+              consumed = true;
+              clearHeld = true;
+              await hold;
+            }
+            return bound.run();
+          },
+          all: bound.all,
+        };
+      },
+    };
+  };
+  const correctPromise = isoB.handleAdminSetupPost(setupPost(CODE), env);
+  for (let i = 0; i < 200 && !clearHeld; i += 1) await new Promise((r) => setTimeout(r, 1));
+  try {
+    assert.ok(clearHeld, "the correct-code request should be holding at the conditional clear");
+    const fifth = await isoA.handleAdminSetupPost(setupPost("wrong-code"), env);
+    assert.equal(fifth.status, 429, "the 5th wrong code lands and locks while the correct code is between claim and clear");
+  } finally {
+    releaseClear();
+  }
+  const correctRes = await correctPromise;
+  assert.equal(correctRes.status, 429, "conditional clear must refuse to wipe a just-locked window");
+  assert.equal(kv._data.has(KV_ADMIN_TOKEN_KEY), false, "no token may be written");
+  assert.equal(fake._rows.filter((r) => r.at > 0).length, 5, "the 5 failure rows must survive the refused clear");
+});
+
 test("P-09 r4: SUB cache params carry template fields; the global list does not (best stays junk-proof)", () => {
   for (const name of ["uuid", "sni", "host", "path", "port", "security"]) {
     assert.ok(SUB_CACHE_PARAMS.includes(name), `${name} must separate /sub cache keys`);
@@ -451,6 +549,39 @@ test("P-09 r4: /versions cache key uses the resolved limit; invalid n variants s
     assert.equal(third.status, 200);
     assert.notEqual(await third.text(), firstBody, "a different resolved limit must miss the cache");
     assert.equal(fake.store.size, 2);
+  } finally {
+    fake.restore();
+  }
+});
+
+test("P-09 r5: /versions junk params do not mint cache entries or repeat KV reads", async () => {
+  resetRateLimit();
+  const fake = installFakeCaches();
+  try {
+    const kv = createMapKv({
+      BEST_IPS_VERSION_INDEX: JSON.stringify(["BEST_IPS_20261220T000000Z", "BEST_IPS_20261219T000000Z"]),
+    });
+    let indexGets = 0;
+    const origGet = kv.get.bind(kv);
+    kv.get = async (key) => {
+      if (key === "BEST_IPS_VERSION_INDEX") indexGets += 1;
+      return origGet(key);
+    };
+    const env = { SUB_KV: kv };
+    const first = await handleVersions(new Request("https://example.com/versions?n=abc", {
+      headers: { "cf-connecting-ip": uniqueIp("203.0.113"), "user-agent": "curl/8.0" },
+    }), env);
+    assert.equal(first.status, 200);
+    const firstBody = await first.text();
+    assert.equal(fake.store.size, 1);
+    assert.equal(indexGets, 1);
+    const second = await handleVersions(new Request("https://example.com/versions?n=abc&version=ignored&type=x&net=y&junk=1", {
+      headers: { "cf-connecting-ip": uniqueIp("203.0.113"), "user-agent": "curl/8.0" },
+    }), env);
+    assert.equal(second.status, 200);
+    assert.equal(await second.text(), firstBody, "junk params must share the resolved-limit entry");
+    assert.equal(fake.store.size, 1, "junk params mint no extra cache entry");
+    assert.equal(indexGets, 1, "junk params must not repeat the KV index read");
   } finally {
     fake.restore();
   }

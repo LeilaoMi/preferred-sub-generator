@@ -143,12 +143,14 @@ export async function insertFeedback(env, entry) {
     await ensureD1Schema(env.SPEED_DB);
     // P-11 all 单（额度账）：旧守卫每写 COUNT(*) 全表（覆盖索引约 5000 行读）+ NOT IN 全表修剪（约 1 万行读），
     // 满表时单次匿名写约 1.5 万行读，约 330 次/天打满 D1 免费读额度。改用 MAX(id)-MIN(id)+1 估计行数：
-    // id 自增、删除只删最旧 id 前缀，估计值恒等于真实行数；MAX/MIN 走主键索引端点只读个位数行。
+    // id 自增、删除只删最旧 id 前缀，估计值恒等于真实行数。注意守卫里的 MAX/MIN 必须拆成两个标量子查询
+    // （见下方 SQL）：本地 SQLite 3.53.1 EXPLAIN 实测单聚合 MAX-MIN 是 SCAN 覆盖索引、拆分后是 SEARCH
+    // 主键端点；真实 D1 rows_read 禁调生产未测，不宣称个位数读行。
     // 守卫仍在单条 INSERT...SELECT 内原子判定，并发插入等价串行、不会超上限；只有被守卫挡下
     // （表满）才批量删除最旧 500 行腾位后重试，修剪成本摊薄到约每写 1 行扫描。仍失败向上抛错回 503。
     for (let attempt = 0; attempt < 8; attempt += 1) {
       const result = await env.SPEED_DB
-        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT MAX(id) - MIN(id) + 1 FROM speed_feedback), 0) < ?")
+        .prepare("INSERT INTO speed_feedback (created_at, colo, ip_country, isp, speed_mbps, client_hash) SELECT ?, ?, ?, ?, ?, ? WHERE COALESCE((SELECT MAX(id) FROM speed_feedback), 0) - COALESCE((SELECT MIN(id) FROM speed_feedback), 0) + 1 < ?")
         .bind(entry.at, entry.colo, entry.ipCountry, entry.isp, entry.speedMbps, entry.clientHash || null, SPEED_FEEDBACK_MAX_ROWS)
         .run();
       if (result?.meta?.changes !== 0) return "d1";
