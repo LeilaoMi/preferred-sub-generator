@@ -143,12 +143,11 @@ test("check candidates sorts by latency, expands ports and keeps colo", async ()
   assert.equal(result[0].edgeVerified, true);
 });
 
-test("check candidates sorts by speed descending when bandwidth data present", async () => {
-  // 模拟国内场景：延迟低但带宽低的节点 应排在 延迟高但带宽高的节点 之后
+test("check candidates sorts by latency ascending; self-reported speed does not decide order (P-23)", async () => {
   const candidates = [
-    { address: "low-latency", port: 443, speed: 3.2 },   // 低带宽
-    { address: "high-bandwidth", port: 443, speed: 11.6 }, // 高带宽
-    { address: "no-speed", port: 443 },                   // 无带宽数据
+    { address: "low-latency", port: 443, speed: 3.2 },     // 低延迟、低带宽
+    { address: "high-bandwidth", port: 443, speed: 11.6 }, // 高延迟、高自报带宽
+    { address: "no-speed", port: 443 },                    // 无带宽数据
   ];
   const result = await checkCandidates(candidates, [443], {
     checkOne: async (address) => ({
@@ -158,9 +157,10 @@ test("check candidates sorts by speed descending when bandwidth data present", a
     }),
   });
 
-  // 高带宽排第一，低带宽第二，无带宽排最后
-  assert.deepEqual(result.map((item) => item.address), ["high-bandwidth", "low-latency", "no-speed"]);
-  assert.equal(result[0].speed, 11.6);
+  // P-23：第三方自报 speed 只作展示字段，不决定入池顺序；探测延迟升序决定顺序
+  assert.deepEqual(result.map((item) => item.address), ["low-latency", "no-speed", "high-bandwidth"]);
+  assert.equal(result[0].speed, 3.2);
+  assert.equal(result[2].speed, 11.6);
 });
 
 test("check candidates falls back to latency when no speed data", async () => {
@@ -374,7 +374,7 @@ test("build update payload keeps previous nodes when new result is too small", a
 });
 
 test("build update payload keeps version index bounded", async () => {
-  const previousVersionIndex = Array.from({ length: 31 }, (_, index) => `BEST_IPS_OLD_${String(index).padStart(2, "0")}`);
+  const previousVersionIndex = Array.from({ length: 31 }, (_, index) => `BEST_IPS_20260601T0000${String(index).padStart(2, "0")}Z`);
   const payload = await buildUpdatePayload({
     nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
     manualText: "1.1.1.1\n1.1.1.2\n1.1.1.3\n1.1.1.4\n1.1.1.5\n1.1.1.6\n1.1.1.7\n1.1.1.8\n1.1.1.9\n1.1.1.10\n1.1.1.11\n1.1.1.12\n1.1.1.13\n1.1.1.14\n1.1.1.15\n1.1.1.16\n1.1.1.17\n1.1.1.18\n1.1.1.19\n1.1.1.20",
@@ -389,7 +389,7 @@ test("build update payload keeps version index bounded", async () => {
   const expired = JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS);
   assert.equal(index.length, 30);
   assert.equal(index[0], "BEST_IPS_20260603T000000Z");
-  assert.deepEqual(expired, ["BEST_IPS_OLD_29", "BEST_IPS_OLD_30"]);
+  assert.deepEqual(expired, ["BEST_IPS_20260601T000029Z", "BEST_IPS_20260601T000030Z"]);
 });
 
 test("collect candidates records source health and rejects oversized source", async () => {  const result = await collectCandidatesWithHealth({
@@ -521,7 +521,7 @@ test("P0-2 parseCsv honors remarkColumn option", () => {
 });
 
 
-test("build update payload honors source max bytes and version retention options", async () => {  const previousVersionIndex = ["BEST_IPS_A", "BEST_IPS_B", "BEST_IPS_C"];
+test("build update payload honors source max bytes and version retention options", async () => {  const previousVersionIndex = ["BEST_IPS_20260601T000001Z", "BEST_IPS_20260601T000002Z", "BEST_IPS_20260601T000003Z"];
   const payload = await buildUpdatePayload({
     nodeConfig: { sni: "example.com", host: "example.com", security: "tls" },
     manualText: Array.from({ length: 20 }, (_, index) => `1.1.1.${index + 1}`).join("\n"),
@@ -539,7 +539,7 @@ test("build update payload honors source max bytes and version retention options
   assert.equal(sourceHealth.find((item) => item.name === "too-large").ok, false);
   assert.match(sourceHealth.find((item) => item.name === "too-large").error, /source too large/);
   assert.equal(JSON.parse(payload.BEST_IPS_VERSION_INDEX).length, 2);
-  assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), ["BEST_IPS_B", "BEST_IPS_C"]);
+  assert.deepEqual(JSON.parse(payload.BEST_IPS_EXPIRED_VERSIONS), ["BEST_IPS_20260601T000002Z", "BEST_IPS_20260601T000003Z"]);
 });
 
 test("read KV value returns text or null for missing key", async () => {
@@ -614,7 +614,8 @@ test("cfOnly 源只保留 Cloudflare 官方段 IPv4，域名保留，黑名单�
     blacklist: ["172.64.9.0/24"],
   });
   assert.deepEqual(candidates.map((c) => c.address), ["104.16.1.1", "cf.example.com", "150.230.206.131"]);
-  assert.deepEqual(dropped, { blacklisted: 1, notCloudflare: 1 });
+  // P-17 后 dropped 多了 nonPublic 计数；172.64.9.9 是公网 CF 段（不在 172.16/12 内），仍按黑名单计数
+  assert.deepEqual(dropped, { blacklisted: 1, notCloudflare: 1, nonPublic: 0 });
 });
 
 test("手动置顶条目扫描不过审也保留在池里", async () => {

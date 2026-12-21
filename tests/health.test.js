@@ -9,6 +9,10 @@ const nodeEnv = {
   VLESS_PATH: "/ws",
 };
 
+function freshStatus() {
+  return JSON.stringify({ updatedAt: new Date().toISOString(), available: 1 });
+}
+
 function createEnv(values, extra = {}) {
   return {
     SUB_TOKEN: "secret-token",
@@ -25,6 +29,7 @@ function createEnv(values, extra = {}) {
 test("health returns minimal public ok without config details", async () => {
   const response = await handleHealth(new Request("https://example.com/health"), createEnv({
     BEST_IPS: JSON.stringify([{ address: "1.1.1.1" }]),
+    STATUS: freshStatus(),
   }));
   const parsed = await response.json();
 
@@ -45,6 +50,7 @@ test("health returns minimal public failure when required values are missing", a
 test("health full requires admin auth and returns details", async () => {
   const env = createEnv({
     BEST_IPS: JSON.stringify([{ address: "1.1.1.1" }]),
+    STATUS: freshStatus(),
   });
   const denied = await handleHealth(new Request("https://example.com/health/full"), env);
   const allowed = await handleHealth(new Request("https://example.com/health/full", {
@@ -62,8 +68,8 @@ test("health full requires admin auth and returns details", async () => {
 
 test("health ok without node config (VLESS_* 已改为可选)", async () => {
   // 架构变更：VLESS_* 不再是必填（首页用户粘贴节点 / edgetunnel 占位模板），
-  // 健康只看 IP 池是否有可用数据
-  const env = createEnv({ BEST_IPS: JSON.stringify([{ address: "1.1.1.1" }]) }, { VLESS_UUID: "" });
+  // 健康只看 IP 池是否有可用且新鲜的数据（STATUS 12 小时内）
+  const env = createEnv({ BEST_IPS: JSON.stringify([{ address: "1.1.1.1" }]), STATUS: freshStatus() }, { VLESS_UUID: "" });
   const response = await handleHealth(new Request("https://example.com/health"), env);
   assert.equal(response.status, 200);
   assert.deepEqual(await response.json(), { ok: true });

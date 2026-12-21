@@ -7,6 +7,7 @@ import { clampOptions, hashClientIp, insertFeedback, loadFeedback, summarizeFeed
 function createKvEnv() {
   const data = new Map();
   return {
+    IP_HASH_SALT: "test-salt-0123456789abcdef",
     SUB_KV: {
       async get(key) { return data.get(key) ?? null; },
       async put(key, value) { data.set(key, value); },
@@ -25,6 +26,8 @@ function createD1Env() {
         bind: (...args) => ({
           async run() {
             if (sql.startsWith("INSERT INTO speed_feedback")) {
+              const maxRows = args[6];
+              if (Number.isInteger(maxRows) && rows.length >= maxRows) return { success: true, meta: { changes: 0 } };
               rows.push({
                 id: ++seq,
                 created_at: args[0],
@@ -34,6 +37,13 @@ function createD1Env() {
                 speed_mbps: args[4],
                 client_hash: args[5],
               });
+              return { success: true, meta: { changes: 1 } };
+            }
+            if (sql.startsWith("DELETE FROM speed_feedback WHERE created_at <")) {
+              const cutoff = args[0];
+              for (let i = rows.length - 1; i >= 0; i -= 1) {
+                if (rows[i].created_at < cutoff) rows.splice(i, 1);
+              }
               return { success: true };
             }
             throw new Error(`Unexpected run: ${sql}`);
@@ -51,13 +61,27 @@ function createD1Env() {
             db.schemaRuns += 1;
             return { success: true };
           }
+          if (sql.startsWith("DELETE FROM speed_feedback")) {
+            if (rows.length > 5000) rows.splice(0, rows.length - 5000);
+            return { success: true };
+          }
           throw new Error(`Unexpected unbound run: ${sql}`);
         },
       };
       return statement;
     },
   };
-  return { SPEED_DB: db, _rows: rows };
+  const kvData = new Map();
+  return {
+    SPEED_DB: db,
+    _rows: rows,
+    // P-33 all 单：无环境盐时读 KV 预置共享盐且从不自铸；本 env 直接给 IP_HASH_SALT
+    IP_HASH_SALT: "test-salt-0123456789abcdef",
+    SUB_KV: {
+      async get(key) { return kvData.get(key) ?? null; },
+      async put(key, value) { kvData.set(key, value); },
+    },
+  };
 }
 
 function feedbackRequest(body, token) {

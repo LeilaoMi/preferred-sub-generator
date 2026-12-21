@@ -163,8 +163,39 @@ function buildVersionKey(now) {
   return `BEST_IPS_${now.toISOString().replace(/[-:.]/g, "").slice(0, 15)}Z`;
 }
 
+// 版本索引里的合法键只有 buildVersionKey 产出的时间戳格式，且必须是真实存在的日历日期；
+// 索引被写坏（如 ["oops"]、2 月 31 日、非闰年 2 月 29 日）时不得把垃圾值当有效版本键继续传播：
+// 回退轮会拿它当 LATEST_VERSION 并写出同名 KV 键
+function isValidVersionKey(key) {
+  if (typeof key !== "string") return false;
+  const m = /^BEST_IPS_(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(key);
+  if (!m) return false;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const hour = Number(m[4]);
+  const minute = Number(m[5]);
+  const second = Number(m[6]);
+  if (month < 1 || month > 12 || hour > 23 || minute > 59 || second > 59) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day >= 1 && day <= daysInMonth[month - 1];
+}
+
+// 回退轮的"上次成功时间"只能取旧 STATUS 里可解析的时间戳；都没有就留 null，
+// 不能拿本轮时间冒充成功（缺时间戳时旧池会被 /health 当成新鲜）（P-01 复审）
+function validTimestamp(value) {
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  if (String(value).trim() === "") return null;
+  return Number.isFinite(Date.parse(value)) ? value : null;
+}
+
+function previousSuccessTimestamp(previousStatus) {
+  return validTimestamp(previousStatus?.lastSuccessfulRefreshAt) || validTimestamp(previousStatus?.updatedAt);
+}
+
 function buildVersionIndex(previousIndex, versionKey, versionRetention = DEFAULT_VERSION_RETENTION) {
-  const existing = Array.isArray(previousIndex) ? previousIndex.filter((key) => typeof key === "string") : [];
+  const existing = Array.isArray(previousIndex) ? previousIndex.filter(isValidVersionKey) : [];
   const versions = [versionKey, ...existing.filter((key) => key !== versionKey)];
   const keep = Number.isFinite(versionRetention) && versionRetention > 0 ? versionRetention : DEFAULT_VERSION_RETENTION;
   return {
@@ -248,7 +279,7 @@ export async function buildUpdatePayload({
   const nodeHost = (nodeConfig?.host || nodeConfig?.sni || DEFAULT_CHECK_HOST).trim();
   const nodeSecurity = (nodeConfig?.security || "tls").trim() || "tls";
   if (!nodeHost) throw new Error("Missing node host: 请配置 VLESS_SNI / VLESS_HOST 环境变量");
-  const { candidates: allCandidates, sourceHealth } = await collectCandidatesWithHealth({ manualText, remoteSources, fetchImpl, maxSourceBytes, extraBlacklist: process.env.EDGE_BLACKLIST || "", allowRelay: process.env.ALLOW_RELAY !== "0" });
+  const { candidates: allCandidates, sourceHealth, dropped } = await collectCandidatesWithHealth({ manualText, remoteSources, fetchImpl, maxSourceBytes, extraBlacklist: process.env.EDGE_BLACKLIST || "", allowRelay: process.env.ALLOW_RELAY !== "0" });
   // P2-6: IPv6 单独分流，不进 check
   const v6Candidates = [];
   const candidates = [];
@@ -326,6 +357,8 @@ export async function buildUpdatePayload({
     name: edgeName(item, index),
     latency: item.latency,
     speed: pickSpeed(item),
+    // P-38: 本轮实测带宽单独落字段，不和源自带 speed 混在一个数里（口径可查）
+    measuredSpeed: Number.isFinite(Number(item.measuredSpeed)) && Number(item.measuredSpeed) > 0 ? Number(item.measuredSpeed) : null,
     colo: item.colo,
     edgeVerified: item.edgeVerified,
     source: item.source,
@@ -338,37 +371,71 @@ export async function buildUpdatePayload({
   const pendingCn = [];
   if (process.env.ALLOW_RELAY !== "0") {
     const passed = new Set(nextBestIps.map((item) => item.address));
-    // 美国反代（已在美国过 trace + 落地白名单）排前面，带上机房
-    for (const item of relayRanked) {
-      if (pendingCn.length >= pendingLimit) break;
-      if (passed.has(item.address)) continue;
+    const pushRelay = (item) => {
+      if (passed.has(item.address)) return;
       passed.add(item.address);
       pendingCn.push({ address: item.address, port: item.port, ports: [item.port], name: `待验证 ${item.address}`, latency: item.latency, speed: null, colo: item.colo || "", edgeVerified: Boolean(item.colo), source: item.source, pendingCn: true });
-    }
-    for (const candidate of candidates) {
-      if (isUsCheckableRelay(candidate.source)) continue;
-      if (pendingCn.length >= pendingLimit) break;
-      if (candidate.source === "edge-manual" || !isRelaySource(candidate.source)) continue;
-      if (passed.has(candidate.address) || !/^\d+\.\d+\.\d+\.\d+$/.test(candidate.address)) continue;
+    };
+    const pushDirect = (candidate) => {
+      if (passed.has(candidate.address) || !/^\d+\.\d+\.\d+\.\d+$/.test(candidate.address)) return;
       passed.add(candidate.address);
       const port = Number(candidate.port) || 443;
       pendingCn.push({ address: candidate.address, port, ports: [port], name: `待验证 ${candidate.address}`, latency: null, speed: null, colo: "", edgeVerified: false, source: candidate.source, pendingCn: true });
+    };
+    const directCandidates = candidates.filter(
+      (candidate) => !isUsCheckableRelay(candidate.source) && candidate.source !== "edge-manual" && isRelaySource(candidate.source),
+    );
+    // P-24: 美国反代（已在美国过 trace + 落地白名单）优先，但先给直进池的 cmliu 等
+    // 留约四成名额——以前 relayRanked 填满上限时 cmliu 永远进不了国内实测池。
+    // 直进池候选不够时，剩余名额二轮还给美国反代，不浪费。
+    const directReserve = pendingLimit > 0 ? Math.ceil(pendingLimit * 0.4) : 0;
+    const relayFirstCap = Math.max(0, pendingLimit - directReserve);
+    for (const item of relayRanked) {
+      if (pendingCn.length >= relayFirstCap) break;
+      pushRelay(item);
+    }
+    for (const candidate of directCandidates) {
+      if (pendingCn.length >= pendingLimit) break;
+      pushDirect(candidate);
+    }
+    for (const item of relayRanked) {
+      if (pendingCn.length >= pendingLimit) break;
+      pushRelay(item);
     }
   }
-  const protectedByPrevious = nextBestIps.length < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
+  // 覆盖阈值只数过审条目：未过审手动条目（edgeVerified=false）凑数不得顶替旧池（P-07）
+  const verifiedAvailable = aggregated.filter((item) => item.edgeVerified).length;
+  const protectedByPrevious = verifiedAvailable < MIN_AVAILABLE_TO_OVERWRITE && Array.isArray(previousBestIps) && previousBestIps.length > 0;
+  // 冷启动空产物（无旧池可保护、本轮过审与未过审全为空）也不能当成功刷新：不建新版本、不刷时间戳、不追加趋势（Instinct 终审）
+  const emptyProduct = nextBestIps.length === 0;
+  const keepPreviousMeta = protectedByPrevious || emptyProduct;
   const bestIps = protectedByPrevious ? previousBestIps : nextBestIps;
-  const versionKey = buildVersionKey(now);
-  const versionIndex = buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
+  // 回退时不新建版本键、也不覆写旧版本快照键：降级副本不冲刷历史版本（P-01）；
+  // 有旧索引就沿用其最新键作 latest 指针（指向 KV 里原样保留的旧快照），失败轮的返回对象
+  // 里不出现该旧键，避免用本轮池把历史快照覆写（空产物旧池缺失时更会写成 []）；没有有效
+  // 旧索引时 versionKey 留 null 且不写版本快照（不把旧池标成今日新版）
+  const previousVersions = Array.isArray(previousVersionIndex) ? previousVersionIndex.filter(isValidVersionKey) : [];
+  const versionKey = keepPreviousMeta
+    ? (previousVersions[0] || null)
+    : buildVersionKey(now);
+  const versionIndex = keepPreviousMeta
+    ? { versions: [...previousVersions], expired: [] }
+    : buildVersionIndex(previousVersionIndex, versionKey, versionRetention);
+  const previousSuccessAt = previousSuccessTimestamp(previousStatus);
   const currentStatus = {
-    updatedAt: now.toISOString(),
+    // 回退时 updatedAt 停在上次成功刷新时间（无可解析的旧时间戳时留 null），/status 新旧判定才能看出降级时长（P-01）
+    updatedAt: keepPreviousMeta ? previousSuccessAt : now.toISOString(),
     available: bestIps.length,
     newAvailable: nextBestIps.length,
+    verifiedAvailable,
     lastRawAvailable: nextBestIps.length,
-    lastSuccessfulRefreshAt: protectedByPrevious ? (previousStatus?.lastSuccessfulRefreshAt || null) : now.toISOString(),
-    consecutiveFallbacks: protectedByPrevious ? previousFallbackCount(previousStatus) + 1 : 0,
+    lastSuccessfulRefreshAt: keepPreviousMeta ? previousSuccessAt : now.toISOString(),
+    consecutiveFallbacks: keepPreviousMeta ? previousFallbackCount(previousStatus) + 1 : 0,
     sourceCount: remoteSources.length + 1,
     sourceMode: "cloudflare-edge",
     sourceHealth,
+    // P-17 补单：过滤丢弃汇总进 STATUS，方便确认非公网/黑名单丢弃量（以前只在 collect 内部计数没人接）
+    dropped,
     requireCfRay,
     allowTcpOnly,
     checked: checked.length,
@@ -381,21 +448,23 @@ export async function buildUpdatePayload({
     averageSpeedNewScan: averageSpeed(nextBestIps),
     minAvailableToOverwrite: MIN_AVAILABLE_TO_OVERWRITE,
     protectedByPrevious,
-    lastError: protectedByPrevious ? `本次可用节点少于 ${MIN_AVAILABLE_TO_OVERWRITE}，已保留上次可用结果` : null,
+    lastError: protectedByPrevious ? `本次可用节点少于 ${MIN_AVAILABLE_TO_OVERWRITE}，已保留上次可用结果` : emptyProduct ? "本次可用节点为 0，未生成新版本" : null,
   };
 
   return {
     BEST_IPS: JSON.stringify(bestIps, null, 2),
     BEST_IPS_V6: JSON.stringify(v6Pool, null, 2),
     CN_PENDING_IPS: JSON.stringify(pendingCn),
-    [versionKey]: JSON.stringify(bestIps, null, 2),
+    ...(versionKey && !keepPreviousMeta ? { [versionKey]: JSON.stringify(bestIps, null, 2) } : {}),
     BEST_IPS_LAST: JSON.stringify(bestIps, null, 2),
-    BEST_IPS_LATEST_VERSION: versionKey,
+    BEST_IPS_LATEST_VERSION: versionKey || "",
     BEST_IPS_VERSION_INDEX: JSON.stringify(versionIndex.versions, null, 2),
     BEST_IPS_EXPIRED_VERSIONS: JSON.stringify(versionIndex.expired, null, 2),
-    BEST_IPS_TREND: JSON.stringify(buildTrendHistory(previousTrend, currentStatus, now), null, 2),
+    // 回退轮不追加趋势：趋势只记真实刷新，降级副本不冲刷历史（P-01）
+    BEST_IPS_TREND: JSON.stringify(keepPreviousMeta ? (Array.isArray(previousTrend) ? previousTrend : []) : buildTrendHistory(previousTrend, currentStatus, now), null, 2),
     LAST_RUN_AT: now.toISOString(),
-    LAST_RUN_OK: String(bestIps.length > 0),
+    // 回退保留旧池不算本轮成功（P-01）
+    LAST_RUN_OK: String(!protectedByPrevious && nextBestIps.length > 0),
     LAST_RUN_AVAILABLE: String(bestIps.length),
     LAST_RUN_NEW_AVAILABLE: String(nextBestIps.length),
     STATUS: JSON.stringify(currentStatus, null, 2),
@@ -491,8 +560,11 @@ async function readPreviousAlertState() {
   }
 }
 
-function numberEnv(name) {
-  const value = Number(process.env[name]);
+export function numberEnv(name) {
+  const raw = process.env[name];
+  // GitHub 未设 vars 时注入空字符串：Number("")===0 会把告警阈值清零，必须当作未设（P-05）
+  if (raw === undefined || raw === null || String(raw).trim() === "") return undefined;
+  const value = Number(raw);
   return Number.isFinite(value) ? value : undefined;
 }
 

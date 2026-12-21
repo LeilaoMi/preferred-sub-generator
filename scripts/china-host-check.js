@@ -51,14 +51,17 @@ export function httpResultToCheck(probeResult) {
   return { ...base, ok: false, error: `http-${code || "?"}` };
 }
 
-async function createHttp({ target, host, locations, fetchImpl, token }) {
+export async function createHttp({ target, host, locations, fetchImpl, token, port }) {
   const headers = gpHeaders(token, true);
   const request = { path: "/cdn-cgi/trace", method: "GET" };
   if (host) request.host = host;
+  // P-21: 组合测必须测目标实际端口，写回的 port 才是实测端口；域名体检不传 port 走 HTTPS 默认 443
+  const measurementOptions = { protocol: "HTTPS", request };
+  if (Number.isFinite(Number(port)) && Number(port) > 0) measurementOptions.port = Number(port);
   const response = await fetchImpl(API, {
     method: "POST",
     headers,
-    body: JSON.stringify({ type: "http", target, locations, measurementOptions: { protocol: "HTTPS", request } }),
+    body: JSON.stringify({ type: "http", target, locations, measurementOptions }),
   });
   if (response.status === 429) return { rateLimited: true };
   const data = await response.json().catch(() => ({}));
@@ -96,9 +99,12 @@ export function pickComboTargets(snapshot, topN) {
       const item = Array.isArray(list) ? list[i] : null;
       if (!item) continue;
       progressed = true;
-      if (seen.has(item.address) || out.length >= topN) continue;
-      seen.add(item.address);
-      out.push({ address: item.address, port: Number(item.port) || 443 });
+      // P-21: 按 IP+端口去重，同 IP 不同端口各测各的，不互相顶替
+      const port = Number(item.port) || 443;
+      const key = `${item.address}|${port}`;
+      if (seen.has(key) || out.length >= topN) continue;
+      seen.add(key);
+      out.push({ address: item.address, port });
     }
     if (!progressed) break;
   }
@@ -108,7 +114,8 @@ export function pickComboTargets(snapshot, topN) {
 // 告警只在「被墙名单变化」或「某网已验证节点 < 阈值」时推，同样内容 24 小时内不重复
 export function hostAlertDecision({ summary, snapshot, previous, now = Date.now(), minVerified = 10, repeatHours = 24 }) {
   const blocked = summary.flatMap((item) => item.blockedIsps.map((isp) => `${item.host}@${isp}`)).sort();
-  const low = SNAPSHOT_ISPS.filter((isp) => Array.isArray(snapshot?.[isp]) && snapshot[isp].length < minVerified).sort();
+  // 快照缺某个运营商列表按 0 个算：无快照/缺列表时也要告警，不能静默报恢复（P-03）
+  const low = SNAPSHOT_ISPS.filter((isp) => (Array.isArray(snapshot?.[isp]) ? snapshot[isp].length : 0) < minVerified).sort((a, b) => a.localeCompare(b));
   const signature = JSON.stringify({ blocked, low });
   const changed = signature !== previous?.signature;
   const lastSent = Date.parse(previous?.lastSentAt || "");
@@ -118,7 +125,7 @@ export function hostAlertDecision({ summary, snapshot, previous, now = Date.now(
   const names = { CT: "电信", CU: "联通", CM: "移动" };
   const lines = [];
   if (blocked.length) lines.push(`被墙域名：${blocked.map((b) => { const [h, i] = b.split("@"); return `${h}（${names[i]}）`; }).join("、")}`);
-  if (low.length) lines.push(`国内已验证节点不足 ${minVerified} 个：${low.map((i) => `${names[i]} ${snapshot[i].length}`).join("、")}`);
+  if (low.length) lines.push(`国内已验证节点不足 ${minVerified} 个：${low.map((i) => `${names[i]} ${Array.isArray(snapshot?.[i]) ? snapshot[i].length : 0}`).join("、")}`);
   if (!hasProblem) lines.push("已恢复：没有被墙域名，三网已验证节点充足");
   return { notify, signature, hasProblem, text: `[优选订阅] 国内体检\n${lines.join("\n")}` };
 }
@@ -156,8 +163,12 @@ export async function runHostCheck({ kv, env = {}, fetchImpl = fetch, token = ""
   }
   const previousHealth = await read(HOST_HEALTH_KEY);
   const config = { rotate: env.SUB_ROTATE_HOSTS === "1", hosts };
-  const health = fresh.length ? mergeHostHealth(previousHealth, fresh, at, config) : { ...(previousHealth || { checkedAt: null, hosts: {} }), config };
-  if (fresh.length || JSON.stringify(previousHealth?.config) !== JSON.stringify(config)) await writeKvValue({ ...kv, key: HOST_HEALTH_KEY, value: JSON.stringify(health), fetchImpl });
+  // 全失败时旧健康只能标过期继续用：checkedAt 停在上次成功时间，加 stale 与失败原因，/status 靠它判新旧（P-03）
+  const hostCheckFailed = hosts.length > 0 && fresh.length === 0;
+  const health = fresh.length
+    ? mergeHostHealth(previousHealth, fresh, at, config)
+    : { ...(previousHealth || { checkedAt: null, hosts: {} }), config, stale: true, lastAttemptAt: at, lastError: rateLimited ? "rate-limited" : "all-measurements-failed" };
+  await writeKvValue({ ...kv, key: HOST_HEALTH_KEY, value: JSON.stringify(health), fetchImpl });
   const summary = summarizeHostHealth(health, hosts);
 
   // 第二步：组合实测。每个运营商用一个当前没被墙的域名
@@ -177,7 +188,7 @@ export async function runHostCheck({ kv, env = {}, fetchImpl = fetch, token = ""
   for (const target of targets) {
     if (rateLimited) break;
     for (const [host, isps] of Object.entries(groups)) {
-      const { checks, rateLimited: limited } = await measure({ target: target.address, host, locations: isps.map((isp) => ispLocation(isp, 1)), fetchImpl, token, pollMs });
+      const { checks, rateLimited: limited } = await measure({ target: target.address, host, port: target.port, locations: isps.map((isp) => ispLocation(isp, 1)), fetchImpl, token, pollMs });
       if (limited) { rateLimited = true; break; }
       for (const check of checks) {
         if (!isps.includes(check.isp) || check.ignore) continue;
@@ -209,7 +220,7 @@ export async function runHostCheck({ kv, env = {}, fetchImpl = fetch, token = ""
   const blocked = summary.filter((item) => item.blockedIsps.length).map((item) => `${item.host}:${item.blockedIsps.join("/")}`);
   if (blocked.length) console.log(`被墙：${blocked.join(", ")}`);
   if (rateLimited) console.log("Globalping 额度用完，本轮提前结束（已测结果照常写入）");
-  return { hosts: hosts.length, hostChecks: fresh.length, combo: comboEntries.length, comboOk: comboEntries.filter((e) => e.ok).length, blocked, rateLimited };
+  return { hosts: hosts.length, hostChecks: fresh.length, combo: comboEntries.length, comboOk: comboEntries.filter((e) => e.ok).length, blocked, rateLimited, failed: hostCheckFailed, failureReason: hostCheckFailed ? (rateLimited ? "rate-limited" : "all-measurements-failed") : null };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
@@ -222,7 +233,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   };
   const comboTop = process.env.CN_COMBO_TOP === undefined || process.env.CN_COMBO_TOP === "" ? 10 : Number(process.env.CN_COMBO_TOP) || 0;
   runHostCheck({ kv, env: process.env, token: process.env.GLOBALPING_TOKEN || "", comboTop })
-    .then((r) => console.log(JSON.stringify(r)))
+    .then((r) => { console.log(JSON.stringify(r)); if (r.failed) process.exitCode = 1; })
     .catch((error) => {
       console.error(`失败: ${error.message}`);
       process.exitCode = 1;

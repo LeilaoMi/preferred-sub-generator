@@ -1,3 +1,5 @@
+import { scoreForNode } from "./ip-feedback.js";
+
 const MAX_COLO_FILTER = 10;
 
 export function parseColoFilter(value, request) {
@@ -113,24 +115,28 @@ export function decorateMeasured(node, score) {
     userRegion: score.region || undefined,
     userSpeed: score.speed != null && Number.isFinite(Number(score.speed)) ? round(Number(score.speed), 2) : undefined,
     userSamples: Number.isFinite(Number(score.samples)) ? Number(score.samples) : undefined,
+    // P-36: 快照/社区兜底分数带 stale 标记，节点名不能还标「实测」
+    ...(score.stale ? { userRttStale: true } : {}),
   };
 }
 
 // 两池模型（2026-10-12）：
 // 池 A：Leo 实测 ok 的节点，按实测 RTT 升序——这是唯一真实信号，快者先。
 // 池 B：其余过审节点（6 小时内验证活着），保持池顺序——不假装知道快慢。
-// 实测判死的直接剔除；若全部判死则保留原列表（订阅不断流）。
+// 实测判死的直接剔除；全部判死时返回空，不再退回含判死节点的原列表（P-21 续修：
+// 判死端口不得输出，调用方按显式空结果处理）。
 export function orderNodesByMeasurement(nodes, scores, options = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const rttDropMs = resolveRttDropMs(options);
 
-  const alive = list.filter((node) => scores?.get(node?.address)?.unreachable !== true);
-  const base = alive.length > 0 ? alive : list;
+  // P-21 续修：评分口径必须与输出端口一致——节点端口已在上游统一为偏好端口时，
+  // 这里按输出端口查到的判死成绩直接剔除；全部判死返回空，不把判死节点当可用输出。
+  const base = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
 
   const measured = [];
   const rest = [];
   base.forEach((node) => {
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     if (isMeasuredOk(score, rttDropMs)) {
       measured.push({ node, score, rtt: Number(score.rtt) });
     } else {
@@ -160,11 +166,10 @@ export function sampleNodes(nodes, { limit, scores, random = Math.random, rttDro
   const list = Array.isArray(nodes) ? nodes : [];
   const dropMs = rttDropMs ?? readRttDropMs(env || {});
 
-  // 与排序模式相同口径：本地实测判死的剔除；若全部判死则保留全量，避免订阅被清空
+  // 与排序模式相同口径：本地实测判死的剔除；全部判死返回空，不再保留含判死节点的全量（P-21 续修）
   let base = list;
   if (scores && scores.size > 0) {
-    const filtered = list.filter((node) => scores.get(node?.address)?.unreachable !== true);
-    if (filtered.length > 0) base = filtered;
+    base = list.filter((node) => scoreForNode(scores, node)?.unreachable !== true);
   }
 
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0
@@ -173,7 +178,7 @@ export function sampleNodes(nodes, { limit, scores, random = Math.random, rttDro
 
   // Efraimidis–Spirakis 加权不放回抽样：key = random^(1/weight)，权重越高越容易排前面
   const keyed = base.map((node) => {
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     const weight = sampleWeight(score, dropMs);
     const draw = Number(random());
     const safe = Number.isFinite(draw) ? Math.min(Math.max(draw, Number.EPSILON), 1 - Number.EPSILON) : 0.5;
@@ -210,6 +215,11 @@ export function withPreferredPort(node, portOrder) {
 const DEFAULT_MIN_NODES = 10;
 const PINNED_SOURCES = new Set(["edge-manual", "pinned"]);
 
+// P-22 all 单：手动置顶节点（manual.txt 条目）的判定，默认排名与 mode=sample / rank=off 共用同一口径
+export function isPinnedNode(node) {
+  return PINNED_SOURCES.has(node?.source);
+}
+
 // 反代 IP（relay-* / cmliu 源）国内实测通过时排序加分：联通 5G 上官方 104 段常不通，
 // 美国反代出口跟着反代走（实测落洛杉矶），对 AI 站更稳。SUB_RELAY_BONUS_MS=0 关掉。
 const DEFAULT_RELAY_BONUS_MS = 60;
@@ -231,20 +241,20 @@ export function readMinNodes(env = {}) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : DEFAULT_MIN_NODES;
 }
 
-export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, rttDropMs, fill = true } = {}) {
+export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, rttDropMs, fill = true, allowEmptyFallback = true } = {}) {
   const list = Array.isArray(nodes) ? nodes : [];
   const dropMs = rttDropMs ?? readRttDropMs(env);
   const floor = minNodes ?? readMinNodes(env);
   const cap = Number.isFinite(Number(limit)) && Number(limit) > 0 ? Number(limit) : list.length;
 
-  const isDead = (node) => scores?.get(node?.address)?.unreachable === true;
+  const isDead = (node) => scoreForNode(scores, node)?.unreachable === true;
   const relayBonus = readRelayBonusMs(env);
   const measured = [];
   const pinned = [];
   const rest = [];
   for (const node of list) {
     if (isDead(node)) continue;
-    const score = scores?.get(node?.address);
+    const score = scoreForNode(scores, node);
     if (isMeasuredOk(score, dropMs)) measured.push({ node, rtt: Number(score.rtt), score, bonus: isRelayNode(node) ? relayBonus : 0 });
     else if (PINNED_SOURCES.has(node?.source)) pinned.push(node);
     else rest.push(node);
@@ -255,8 +265,10 @@ export function selectVerifiedNodes(nodes, scores, { limit, minNodes, env = {}, 
   // fill=false（开了落地白名单）：没实测过的节点证明不了落地，不拿来补位
   const filler = fill && verified.length < floor ? rest.slice(0, floor - verified.length) : [];
   let result = [...verified, ...filler];
-  // 全部被判死时保留原列表，订阅不断流（开了白名单也一样：稳定优先，空订阅比落地不符更糟；
-  // 实际很少走到这里，前面有落地合格的国内快照兜底）
-  if (result.length === 0) result = list.slice();
+  // 全部被判死时：allowEmptyFallback 只兜未判死的节点，判死端口永不进回退名单（P-21 续修）；
+  // 全判死则保持空，由上层返回显式空结果（503）而不是发判死节点。
+  // P-22: 开了落地白名单的 /sub 传 allowEmptyFallback=false——静默退回未过滤列表等于白名单失效，
+  // 宁可让上层返回显式空结果错误（503），也不发一池落点不符的节点冒充白名单生效。
+  if (result.length === 0 && allowEmptyFallback) result = list.filter((node) => !isDead(node));
   return result.slice(0, cap);
 }

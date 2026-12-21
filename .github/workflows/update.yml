@@ -30,6 +30,8 @@ jobs:
           persist-credentials: false
           repository: ${{ github.repository_owner }}/cf-termux-pick
           path: cf-termux-pick
+          # P-08: 全量历史才能按 best-ips.txt 自身的最后变更时间算年龄；浅克隆只有仓库 HEAD 时间，会被无关提交掩盖陈旧
+          fetch-depth: 0
           sparse-checkout: |
             best-ips.txt
 
@@ -37,7 +39,20 @@ jobs:
         run: |
           SRC=cf-termux-pick/best-ips.txt
           DST=sources/edge/manual.txt
-          if [ -s "$SRC" ] && grep -qvE '^\s*(#|$)' "$SRC"; then
+          # P-08: 按 best-ips.txt 文件自己的最后变更时间算年龄（全量历史 + 路径限定 log），秒级精度。
+          # 陈旧超过 14 天（1209600 秒）就跳过同步、沿用仓库现有 manual.txt，不让旧快照覆盖掉人工维护的置顶；
+          # 时间戳在未来（时钟异常/伪造）或时间算不出来（git log 失败/空）同样跳过同步——无法确认新鲜度时
+          # 不能让可能陈旧的快照覆盖 manual.txt，这是 fail-closed：宁可本轮沿用旧名单，也不要静默用过期名单替换人工维护的置顶。
+          # 年龄判定在 scripts/manual-source-age.sh（抽出后回归测试直接执行同一脚本覆盖秒级边界/未来/缺失）；本处只取文件时间再调用它。
+          SKIP_SYNC=0
+          if [ -s "$SRC" ]; then
+            FILE_TS=$(git -c safe.directory="$PWD/cf-termux-pick" -C cf-termux-pick log -1 --format=%ct -- best-ips.txt 2>/dev/null || echo "")
+            AGE_DECISION=$(FILE_TS="$FILE_TS" bash scripts/manual-source-age.sh)
+            SKIP_SYNC="${AGE_DECISION#SKIP_SYNC=}"
+          fi
+          if [ "$SKIP_SYNC" -eq 1 ]; then
+            echo "Skipped stale cf-termux-pick best-ips.txt, keeping existing manual.txt"
+          elif [ -s "$SRC" ] && grep -qvE '^\s*(#|$)' "$SRC"; then
             # 保留 manual.txt 开头的注释说明，只替换 IP 部分
             grep -E '^\s*#' "$DST" > /tmp/manual.txt || true
             grep -vE '^\s*(#|$)' "$SRC" >> /tmp/manual.txt

@@ -41,7 +41,7 @@ UUID、域名、路径这些节点参数由 edgetunnel 自己保管，本项目�
 flowchart LR
     subgraph GA["GitHub Actions（定时）"]
         U["Update<br/>每 6 小时<br/>汇总候选源 → 美国初筛"]
-        P["China Probe<br/>每 2 小时<br/>Globalping 国内三网实测"]
+        P["China Probe<br/>每小时触发、约每 2 小时一轮<br/>Globalping 国内三网实测"]
         H["China Host Check<br/>每 6 小时<br/>域名体检 + IP×域名组合测"]
     end
     M["手机 cf-termux-pick<br/>（可选）"] -.实测结果.-> P
@@ -81,11 +81,11 @@ flowchart LR
    |---|---|---|
    | `CLOUDFLARE_ACCOUNT_ID` | 是 | Cloudflare 控制台右侧栏的账户 ID |
    | `CLOUDFLARE_API_TOKEN` | 是 | 「我的个人资料 → API 令牌」创建，权限：**Cloudflare Pages：编辑**、**Workers KV 存储：编辑**；可加 **D1：编辑**（不加也能跑，测速回传改存 KV） |
-   | `GLOBALPING_TOKEN` | 建议 | [globalping.io](https://globalping.io) 免费注册获取，国内实测额度更高 |
+   | `GLOBALPING_TOKEN` | 实际需要 | [globalping.io](https://globalping.io) 免费注册获取；带自定义 Host/path 的 HTTP 实测需要认证，无 token 时匿名额度低、每轮预算只有 60（有 token 默认 120） |
 
 3. 在 Actions 页依次手动运行：**Deploy to Cloudflare Pages** → **Update Preferred Subscription** → **China Probe (Globalping)**。
 
-KV 命名空间、D1 数据库、Pages 项目都由 `scripts/cf-bootstrap.js` 自动查找或创建，不用改任何文件。部署地址在 Cloudflare 控制台的 Pages 项目页可以看到（默认项目名 `preferred-sub-generator`，可用 Actions 变量 `PAGES_PROJECT` 修改）。之后每次 push 到 `main` 都会自动重新部署。
+KV 命名空间、D1 数据库、Pages 项目都由 `scripts/cf-bootstrap.js` 自动查找或创建，不用改任何文件。部署地址在 Cloudflare 控制台的 Pages 项目页可以看到（默认项目名 `preferred-sub-generator`，可用 Actions 变量 `PAGES_PROJECT` 修改）。之后 push 到 `main` 会先跑全量测试，测试通过才自动部署（Deploy 工作流内 test job 先行、deploy job 门控；也可手动触发，同样先测 `main`）。
 
 > [!TIP]
 > 想让结果更贴近你的线路，再去 **Variables** 里填 `CHECK_HOSTS`、`VLESS_HOST` 和 `SUB_DEFAULT_ISP`，见 [配置](#配置)。
@@ -156,10 +156,10 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 
 | 名称 | 作用 |
 |---|---|
-| `CLOUDFLARE_API_TOKEN` | Cloudflare API 令牌（旧名 `CLOUDFLARE_API_TOKEN_2` 仍兼容，二者填一个即可） |
+| `CLOUDFLARE_API_TOKEN` | Cloudflare API 令牌（旧名 `CLOUDFLARE_API_TOKEN_2` 仍兼容，二者填一个即可；工作流统一注入为环境变量 `CLOUDFLARE_API_TOKEN`，本地手动跑 `node` 脚本只认这个环境变量名，旧名需自行映射） |
 | `CLOUDFLARE_ACCOUNT_ID` | Cloudflare 账户 ID |
 | `CLOUDFLARE_NAMESPACE_ID` | 可选。指定已有的 KV 命名空间；不填时自动查找或创建名为 `preferred-sub-generator-kv` 的命名空间 |
-| `GLOBALPING_TOKEN` | 可选。提高 Globalping 额度 |
+| `GLOBALPING_TOKEN` | 实际需要。带自定义 Host/path 的 HTTP 实测要认证；无 token 时匿名额度低、每轮预算 60（有 token 默认 120） |
 | `TG_BOT_TOKEN` + `TG_CHAT_ID` | 可选。Telegram 告警 |
 | `BARK_URL` | 可选。iOS Bark 告警，如 `https://api.day.app/你的key` |
 | `UPDATE_WEBHOOK_URL` | 可选。告警 Webhook，原样 POST JSON |
@@ -189,20 +189,22 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `ALERT_REPEAT_HOURS` | Update | `24` | 同一告警的重复提醒间隔（小时） |
 | `UPDATE_WEBHOOK_ALWAYS` | Update | 空 | `1`：每次刷新都推送，而不只在状态变化时 |
 
+注：`ALERT_*` 数值变量未设时 GitHub 注入的是空字符串，代码按未设处理走默认值，不会变成 `0`；只有显式填 `0` 才按 `0` 生效。
+
 </details>
 
 ### Cloudflare Pages 环境变量
 
-这些变量只在 Pages 项目里配置才生效，填在 GitHub Actions 里无效。改完需要重新部署（push 一次或手动运行 Deploy）才生效。
+这些变量只在 Pages 项目里配置才生效，填在 GitHub Actions 里无效——但 `SUB_PUBLIC` 是例外，见下方该行：它以 GitHub 仓库变量为持久来源，部署时写入运行时配置。改完需要重新部署（push 一次或手动运行 Deploy）才生效。
 
 部署以 `wrangler.toml` 作为 Pages 项目配置的唯一来源，文件里没有 `[vars]`，控制台中的明文变量可能在部署时被清除，加密变量不受影响。建议所有变量都以「加密 / Secret」类型添加。
 
 | 变量 | 默认 | 作用 |
 |---|---|---|
-| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP） |
+| `SUB_PUBLIC` | 公开 | 设为 `0` 后，`/sub`、`/best`、`/versions` 必须带只读 token（edgetunnel 探测请求除外，只返回候选 IP）。关闭匿名时以仓库变量 `vars.SUB_PUBLIC` 为持久来源（设为 `0`）：部署工作流把它传给 bootstrap 写进运行时 `wrangler.toml` 的 `[vars]` 并随部署生效；Pages 仪表盘变量仅作同值镜像，只设仪表盘明文变量可能在部署时被清掉、不会持久生效 |
 | `SUB_READ_TOKEN` | 空 | 只读 token（`?t=` 或 `Authorization: Bearer`），用于订阅类接口 |
 | `SUB_TOKEN` | 空 | 管理 token，用于 `/health/full`、`/api/template`、`/api/ip-feedback` 等；也可以用 `/setup.html` 存进 KV |
-| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位） |
+| `SETUP_CODE` | 空 | 开启网页设置管理 token 所需的设置码（至少 8 位，建议 16 位以上随机串，部署清单必勾）；15 分钟窗口内错满 5 次锁定（锁至窗口内最早一行失败时间 +15 分钟）。计数后端只有 D1 一档：必须绑定 `SPEED_DB`（D1），用 `setup_failures` 单语句条件插入门控（错误落行与正确码发 token 前的占位同语句原子判定，窗口内第 5 条失败落行即达到锁定条件、锁定时正确码占位失败同样回 429；成功顺序是 claim（独占门控）→ 条件已发行标记落库（独立永久行，单语句条件插入：本次 claim 行仍在且在 D1 语句执行瞬间仍在 TTL 内（服务端时钟判定，不用客户端冻结时刻）、场上无任何已发行标记、窗口内失败 <5 才落标记，这是发 token 的线性化点；条件插入回执已确认即继续、无需回读，抛错时按本请求 claim 派生的精确标记值回读认领（只认己值，他人标记不认领并按已发行/在途分流，无标记才重试，读不懂先撤可能已落的标记行再回 503）；标记确认前绝不写 KV token）→ 写 token（同值重试，终极失败不撤标记+释放 claim 回 503（报错证明不了 KV 没落字，撤标记会丢跨实例发行凭据；失败行此时从未被删、计数天然不丢，真没落字时标记同样留守，只能经显式人工恢复后重发））→ 写成功后删 claim 行并条件清理失败行（清理再失败只告警，标记与 token 已成立、留待 prune）：两个正确请求并发至多一个 claim 落库、至多一个标记落地，在途的另一个正确请求回 409、已发行后回 403，不依赖最终一致的 KV 有没有读到新 token；已发行标记不会随年龄或单次 KV miss 自动删除（KV 跨位置传播没有硬上限，单次读不到 token 不能证明未落字）：发行中断或写 token 结果不明时标记留守，后续正确请求一律回 403 不重发，只有部署者显式人工恢复后才可重新发行；标记门控被拒（锁在 claim 与标记之间成立）回 429，锁回读出错保守回 429；如需重置网页设置，须同时删掉该已发行标记行（或直接改用 `SUB_TOKEN` 环境变量），跨 isolate 硬保证）；未绑 D1 时网页设置直接回 503 拒绝（KV 最终一致、无全局原子锁，不做计数回退），请绑定 D1 或直接设置 `SUB_TOKEN` |
 | `SUB_RELAY_BONUS_MS` | `60` | 反代 IP（`relay-*`、`cmliu*` 源）国内实测通过时的排序加分（ms），`0` 关闭；负数 / 非法回退为 60，上限 200 |
 | `SUB_LANDING` | 跟随 Actions | 落地白名单；不填时使用 China Probe 写入 KV 的那份 |
 | `SUB_DEFAULT_ISP` | 跟随 Actions | 默认运营商；不填时使用 China Probe 写入 KV 的那份 |
@@ -219,7 +221,7 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 | `SUB_TOKEN_ROTATE_DAYS` | 只读 token 按天数周期自动派生轮换，默认关闭 |
 | `SUB_ALLOWED_IPS` | token 鉴权接口的来源 IP 白名单，逗号分隔 |
 | `ALLOW_QUERY_TOKEN` | `1`：管理接口额外接受 `?token=`（默认只接受 `Authorization: Bearer`） |
-| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；不填时使用 `SUB_TOKEN`，两者都没有时不加盐 |
+| `IP_HASH_SALT` | 测速反馈中访客 IP 哈希的盐；候选值先 trim，只有 trim 后至少 16 位才可用——`IP_HASH_SALT` 空白/过短视为未配置、回退到同样要求 trim 后至少 16 位的 `SUB_TOKEN`，绝不覆盖有效的 `SUB_TOKEN`。只认这两个部署级环境变量（所有 isolate/PoP 读同一值，硬保证一致）；两处都不达标时拒绝本次反馈回 503、不落库，绝不读 KV 里预置的盐、也不自铸随机盐——KV 最终一致证明不了各 PoP 读到同一把盐，拿分叉盐落库的哈希不可比。部署 bootstrap 的 `configured` 只认它本次运行环境里的盐，盐仅写在已提交的 `wrangler.toml` 里不计入、也不会被生成的部署文件带上（这条只影响 bootstrap 的告警口径，在 Pages 机密里配置的盐一切照常）。老部署若此前靠 bootstrap 预置的 KV 盐运行，升级前请先在 Pages 环境变量里配好 `IP_HASH_SALT`（至少 16 位随机串）并重新部署；换盐后历史访客哈希不可比（属预期） |
 | `SUB_RTT_DROP_MS` | 实测延迟超过该值不算通过，默认 `1000` |
 | `SUB_PREFERRED_PORTS` | 覆盖端口优先顺序，如 `443,8443,2053` |
 | `SUB_ROTATE_HOSTS` / `CHECK_HOSTS` | 与 Actions 同名变量含义相同，Pages 端优先 |
@@ -247,11 +249,11 @@ Clash / Stash 输出里的地区分组按同一规则归类。
 
 ## 排序规则
 
-1. **只看国内实测。** 只采信最近 3 天（`SUB_VERIFIED_DAYS`）的结果，按 24 小时半衰期衰减；北京时间 20:00–23:00 晚高峰的实测权重 ×1.5。
+1. **只看国内实测。** 只采信最近 3 天（`SUB_VERIFIED_DAYS`）的结果，按 24 小时半衰期衰减；北京时间 20:00–23:00 晚高峰的实测权重 ×1.5。成绩按「IP+端口」隔离，不同端口的样本不混算；无端口的旧记录只在没有精确端口成绩时兜底。订阅的偏好端口在评分之前统一应用，评分、装饰出的实测延迟和最终输出用的是同一个端口；某个端口被实测判死时，该节点按输出端口剔除，全部判死时返回显式空结果，不再退回含判死节点的原列表。
 2. **手机实测加权。** [cf-termux-pick](https://github.com/LeilaoMi/cf-termux-pick) 回传的结果：WiFi ×1.5，蜂窝网络 ×1.2；出口不在国内（开着 VPN）跑出的结果不收。
-3. **稳定排序分。** 延迟按 20ms 分档；失败率加罚；已知落地机房不在近端（香港、台北、东京、大阪、首尔、新加坡、吉隆坡、曼谷、马尼拉，以及美西 LAX / SJC / SFO / SEA）时加罚 80ms；最近一次成功实测每旧 12 小时加罚 10ms（最多 60ms）。加权后失败多于成功的 IP 直接剔除。同一档里打平时，依次比国内成功率、样本数、实测延迟，最后才按候选池顺序。
+3. **稳定排序分。** 延迟按 20ms 分档；失败率加罚；已知落地机房不在近端（香港、台北、东京、大阪、首尔、新加坡、吉隆坡、曼谷、马尼拉，以及美西 LAX / SJC / SFO / SEA）时加罚 80ms；最近一次成功实测每旧 12 小时加罚 10ms（最多 60ms）。加权后失败多于成功（按 IP+端口分别算）的节点直接剔除。同一档里打平时，依次比国内成功率、样本数、实测延迟，最后才按候选池顺序。
 4. **输出顺序。** 国内实测通过的排最前；新鲜实测不足 `SUB_MIN_NODES` 时，先并入自己的国内快照（排在新鲜实测之后），仍不足再并入社区池（排在最后）；然后是 `sources/edge/manual.txt` 手动置顶；还不足 `SUB_MIN_NODES` 时用过审池按固定顺序补齐。
-5. **落地白名单。** 开了 `SUB_LANDING` 时：落地在白名单外的剔除；没有机房信息的（浏览器测速、旧 TCP 记录）不算实测通过；不再用未实测节点补位。白名单不是硬保证：未实测的手动置顶仍会保留；过滤后一个不剩时退回原候选列表，避免订阅为空。
+5. **落地白名单。** 开了 `SUB_LANDING` 时它是输出约束：默认排名只输出能证明落地在白名单内的实测 ok 节点；`mode=sample` 同样只从已证明节点抽样，`/sub?rank=off` 同样只输出已证明节点；`ip6=1` 追加只收带机房信息且证明在白名单内的 v6 节点（当前 v6 池条目没有机房信息，开白名单时一个都不追加）。一个明确例外：未被实测的手动置顶在默认排名、`mode=sample` 与 `rank=off`（含两者同开）下都保留（已被实测证明落点在外或在该端口被判死的置顶照样剔除），普通未实测节点不享此例外。`/sub?rank=off` 只关排序、仍受落地白名单约束，白名单关闭时同样剔除输出端口判死节点（不要求实测 ok；判死判定与默认排名同一路线口径，探测默认运营商不因关排序丢失，显式 `isp=` 仍覆盖）；`ip6=1` 带显式 `colo` 筛选时只追加机房命中的 v6 节点；`/best?rank=off` 是拉全池供本机实测的口径，不应用白名单。约束下没有可用节点时返回 503 `NO_AVAILABLE_NODES`，不再退回原候选列表。
 6. **按 /24 分配额度。** 每轮国内实测：先测手动置顶和近期通过的 IP；一个 /24 测过 3 个以上 IP 都不通的，只留少量探索额度；有 IP 通过的网段里没测过的 IP 优先。
 7. **反代 IP。** 美国反代池中没测过的 IP 每轮固定拿 40% 额度；国内实测通过后排序加 `SUB_RELAY_BONUS_MS`（默认 60ms）。
 8. **端口。** TLS 订阅只保留 TLS 端口（443、8443、2053、2083、2087、2096），默认 443 优先。
@@ -277,7 +279,7 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 第二种方式的安装与使用见 [docs/termux.md](docs/termux.md)。
 
 > [!IMPORTANT]
-> `update.yml` 每轮还会从**仓库主人自己的** `<你的用户名>/cf-termux-pick` 拉取 `best-ips.txt`，同步为当次运行的手动置顶（不提交回仓库）；没有这个仓库或拉不到时沿用 `sources/edge/manual.txt`。Fork 后无需改工作流。该仓库需设为**公开**：工作流用默认 token 检出，默认不支持私有仓库。
+> `update.yml` 每轮还会从**仓库主人自己的** `<你的用户名>/cf-termux-pick` 拉取 `best-ips.txt`，同步为当次运行的手动置顶（不提交回仓库）；没有这个仓库或拉不到时沿用 `sources/edge/manual.txt`。Fork 后无需改工作流。该仓库需设为**公开**：工作流用默认 token 检出，默认不支持私有仓库。按 `best-ips.txt` 文件自己的最后变更时间判断（秒级精度）：超过 14 天（1209600 秒）没更新（恰好满 1209600 秒仍同步）、或时间戳在未来时跳过同步、沿用仓库现有 `manual.txt`，并在日志打 warning；最后更新时间取不到（`git log` 无输出）时同样跳过同步并打 warning——无法确认新鲜度时不让可能陈旧的快照覆盖 `manual.txt`。
 
 ## 接口与状态页
 
@@ -298,8 +300,10 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 
 打开 `https://你的部署域名/status`：
 
-- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点。
-- `cnHosts`：每个域名在电信、联通、移动下的状态：`ok`、`unstable`、`blocked` 或 `unknown`。匿名访问时域名打码，带只读 token 才显示全名。
+- `status`：`STATUS` 缺失或损坏时为 `missing`（同时有 `missing: true`），不会报 `ok`；缺失按班次漏跑处理，用带外监控盯 `/health` 即可发现。
+- `cnProbe`：最近一轮国内实测的时间、测了多少、成功多少，三网各有多少已验证节点；`ageSeconds` / `stale` / `unhealthy` 按 12 / 24 小时判新旧，`failed` / `failureReason` 标明整轮限流、全创建失败、零结果或无可测目标（空池没目标可测也判失败；Globalping 零有效结果即判失败，哪怕手机端有新记录也一样，手机记录仍照常合并写入反馈；这类轮次不推进游标、不刷 `lastRunAt`）。
+- `cnHosts`：每个域名在电信、联通、移动下的状态：`ok`、`unstable`、`blocked` 或 `unknown`。匿名访问时域名打码，带只读 token 才显示全名；`expired` / `dataStale` / `lastError` 表示只有旧健康数据（全失败轮只标过期，不刷新 `checkedAt`）。注意打码只作用于 `/status` 匿名响应本身；公开仓库 `config/instance.json` 里的节点域名与 `wrangler.toml` 里的 KV/D1 id 仍可见（id 不是凭据），别期待仓库对域名保密。
+- `sources`：各数据源健康计数（总数 / 健康 / 失败）。源返回 200 但解析出 0 个可用候选也算失败；只给计数，不回显源名或地址。
 
 某个运营商显示 `blocked`，说明这个域名在这张网上被封（通常是 SNI 层面）。**换 IP 没用，只能换域名。**
 
@@ -323,9 +327,9 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 | 工作流 | 触发 | 北京时间 | 作用 |
 |---|---|---|---|
 | Update Preferred Subscription（`update.yml`） | 定时 + 手动 | 02:00、08:00、14:00、20:00 | 汇总候选源、美国初筛、建待验证反代池，写 KV |
-| China Probe (Globalping)（`china-probe.yml`） | 定时 + 手动 | 每天偶数整点后 30 分（00:30、02:30 … 22:30） | 国内三网实测、合并手机实测、更新国内快照 |
+| China Probe (Globalping)（`china-probe.yml`） | 定时 + 手动 | 每小时的第 13 分触发，脚本按 100 分钟最小间隔跳过，实际约每 2 小时一轮 | 国内三网实测、合并手机实测、更新国内快照 |
 | China Host Check (Globalping)（`china-host.yml`） | 定时 + 手动 | 03:50、09:50、15:50、21:50 | 域名体检、IP × 域名组合测、告警 |
-| Deploy to Cloudflare Pages（`deploy-pages.yml`） | push 到 `main` + 手动 | — | 准备资源并部署 `public/` 与 `functions/` |
+| Deploy to Cloudflare Pages（`deploy-pages.yml`） | push 到 `main`（先测试、通过才部署）+ 手动 | — | 锁定版本部署 `public/` 与 `functions/` |
 | CI（`ci.yml`） | 每次 push / PR | — | `npm test`、`preflight`、`validate:sources` |
 | Security（`security.yml`） | push 到 `main` / PR | — | gitleaks、semgrep、trivy、zizmor、依赖审查、Biome |
 
@@ -333,11 +337,12 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 ## 安全
 
-- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。在 Pages 设 `SUB_PUBLIC=0` 后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。
+- **匿名请求拿不到你的节点参数。** `/sub` 默认公开，但匿名请求只能使用 URL 里自带的节点参数；服务端模板只对带只读 token 的请求生效。部署侧生效 `SUB_PUBLIC=0`（即仓库变量 `vars.SUB_PUBLIC` 已设为 `0` 并重新部署一次）后普通 `/sub` 必须带 token，但 edgetunnel 探测请求（占位参数 + UA 含 `edgetunnel`）仍可匿名拿到候选 IP，返回内容不含服务端节点模板。公开模式下匿名 `/sub` 响应会经 Cache API 存入边缘缓存 600 秒（代码显式 match/put、缓存键含订阅格式并带 `Vary: User-Agent`；带 token 的响应不缓存），`/best`、`/versions` 同样走 Cache API 但只保留 60 秒；匿名读另有 60 次/分钟限流，edgetunnel 旁路同样计数。
 - **管理 token 只走请求头。** 管理接口默认只接受 `Authorization: Bearer`，不要把管理 token 拼进 URL 或客户端订阅。
-- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
-- **状态页打码。** `/status` 对匿名访问只显示 `a***.example.com` 这样的域名。
-- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐取 `IP_HASH_SALT`，未设时用 `SUB_TOKEN`，两者都没有时不加盐，建议单独设置 `IP_HASH_SALT`。未绑定 D1 时，匿名测速结果不落库。
+- **网页设置防抢占。** `/setup.html` 需要先在 Pages 设 `SETUP_CODE`（至少 8 位，建议 16 位以上）并重新部署；管理 token 至少 12 位，KV 中只存 SHA-256 哈希，设置后锁定。设置码 15 分钟窗口内错满 5 次锁定（锁至窗口内最早一行失败时间 +15 分钟）。计数只有 D1 一档：必须绑定 `SPEED_DB`，用 `setup_failures` 单语句条件插入门控（跨 isolate 原子判定，窗口内第 5 条失败落行即回 429，锁定时正确码占位失败同样回 429；成功顺序是 claim（独占门控）→ 条件已发行标记落库（独立永久行，单语句条件插入：本次 claim 行仍在且在 D1 语句执行瞬间仍在 TTL 内（服务端时钟判定，不用客户端冻结时刻）、场上无任何已发行标记、窗口内失败 <5 才落标记，这是发 token 的线性化点；条件插入回执已确认即继续、无需回读，抛错时按本请求 claim 派生的精确标记值回读认领（只认己值，他人标记不认领并按已发行/在途分流，无标记才重试，读不懂先撤可能已落的标记行再回 503）；标记确认前绝不写 KV token）→ 写 token（同值重试，终极失败不撤标记+释放 claim 回 503（报错证明不了 KV 没落字，撤标记会丢跨实例发行凭据；失败行此时从未被删、计数天然不丢，真没落字时标记同样留守，只能经显式人工恢复后重发））→ 写成功后删 claim 行并条件清理失败行（清理再失败只告警，标记与 token 已成立、留待 prune）：两个正确请求并发至多一个 claim 落库、至多一个标记落地，在途的另一个正确请求回 409、已发行后回 403，不依赖最终一致的 KV 有没有读到新 token；已发行标记不会随年龄或单次 KV miss 自动删除（KV 跨位置传播没有硬上限，单次读不到 token 不能证明未落字）：发行中断或写 token 结果不明时标记留守，后续正确请求一律回 403 不重发，只有部署者显式人工恢复后才可重新发行；标记门控被拒（锁在 claim 与标记之间成立）回 429，锁回读出错保守回 429；如需重置网页设置，须同时删掉该已发行标记行（或直接改用 `SUB_TOKEN` 环境变量））；未绑 D1 时网页设置回 503 拒绝，不回退 KV 计数（KV 最终一致、无全局原子锁，无法承诺硬上限）。锁满自动过期。已配 `SUB_TOKEN` 环境变量时网页设置自动关闭。
+- **网页设置发行中断的人工恢复（显式操作，自动路径不会做）。** 若某次设置在标记落库后中断、或写 token 结果不明回 503 后页面提示已发行：先在 Pages 绑定的 KV 命名空间里查 `ADMIN_TOKEN_SHA256` 是否有值——有值说明已经落字，不要删标记重发（当时提交的明文就是管理 token；明文丢失改走 `SUB_TOKEN` 环境变量）。确认没有值且要放弃那次发行时，在 D1 控制台执行 `SELECT at FROM setup_failures WHERE at < -4000000000000` 定位已发行标记行（正常至多一行；编码 `at = -(4000000000000 + claimAtMs)`，解码 `claimAtMs = -at - 4000000000000` 即那次 attempt 的 epoch 毫秒，claim 行在 `(-4000000000000, 0)`、失败行为正数，不要误删），再按精确值执行 `DELETE FROM setup_failures WHERE at = <该行 at 值>` 只删这一行，最后重新打开 `/setup.html` 用 `SETUP_CODE` 设置新 token（或改配 `SUB_TOKEN` 环境变量）。在单个 PoP 读不到 KV token（stale miss）不算确认未落字，等多久也不能代替这一步显式人工删除。
+- **状态页打码。** `/status` 对匿名访问只显示 `a***.example.com` 这样的域名。打码不覆盖公开仓库本身——`config/instance.json` 的节点域名与 `wrangler.toml` 的 KV/D1 id 在公开仓库中可见（id 不是密钥），不要把域名当秘密，也不要把真实 token/UUID 写进仓库。
+- **访客隐私。** 测速反馈中访客 IP 只存哈希；盐只认部署级环境变量里 trim 后至少 16 位的值（优先 `IP_HASH_SALT`，未设/空白/过短时回退同样至少 16 位的 `SUB_TOKEN`，空白/过短盐不覆盖有效 `SUB_TOKEN`）；两处都不达标时拒绝落库回 503（不读 KV 预置盐、不自铸盐——KV 最终一致无法证明各 PoP 读到同一把盐）。未绑定 D1 时，匿名测速结果不落库；绑定 D1 时匿名回测限流 3 次/分钟，表最多 5000 行：插入守卫用 `MAX(id)-MIN(id)+1` 索引估计行数单语句原子封顶（并发不超上限；守卫的 MAX/MIN 拆为两个标量子查询，本地 SQLite EXPLAIN 实测走主键端点查找、单聚合写法则扫覆盖索引，真实 D1 rows_read 未测、禁调生产不宣称个位数读行），满员才批量修剪最旧 500 行，不再靠每写全表清理；失败则本次不落库并回 503。内存限流按 isolate 计数，要硬限流请在 Zone/WAF 层加规则。
 - **静态页面安全头。** `public/_headers` 禁止被 iframe 嵌入并带 CSP；`robots.txt` 禁止索引。
 - **仓库扫描。** Security 工作流在 push 与 PR 上做密钥泄露与代码扫描。请勿把真实 UUID、token 提交进仓库。
 
@@ -348,8 +353,11 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 - **`workers.dev` 在国内基本不可用**，不要用作节点域名；`pages.dev` 也有被干扰的风险。
 - **美国能通不代表国内能通。** 同一个 IP 配同一个域名，美国返回 200，国内可能返回 `1034`，只有国内组合测能判断。
 - **出口 IP 不可控。** Cloudflare 访问目标网站时的出口 IP 由 Cloudflare 分配，本项目只能影响入口（以及通过 `SUB_LANDING` 影响出口所在机房）。
-- **Globalping 有额度限制。** 手动连续触发任务可能被限流；被限流时本轮提前结束，已测结果照常写入，不会清空数据。
+- **Globalping 有额度限制。** 手动连续触发任务可能被限流；被限流时本轮提前结束，已测结果照常写入，不会清空数据。整轮限流、全部创建失败或零结果（包括创建/等待都成功但没有任何一条有效结果）时该班判失败（非 0 退出），游标与上次运行时间不推进。（PR1 假绿修复合入后，本轮未成功时 `cnProbe` 状态还会给出 `failureReason`：`quota-exhausted` / `rate-limited` / `all-create-failed` / `zero-result`，标明实际原因。）
 - **IPv6 未经实测。** GitHub Actions 没有 IPv6 出口，IPv6 候选只进独立池，仅在 `?ip6=1` 时追加。
+- **KV 多键写入非原子。** 脚本侧每个键的写入有有限重试（默认 3 次、退避重试 429/5xx），但一轮要写多个键（如先 `BEST_IPS` 后 `STATUS`），中途失败仍会留下整轮混合代际的中间态，重试只能降低单个键的瞬时失败概率，不能保证整轮原子。
+- **relay 日期快照只读最新 3 份。** `sources/relay/` 下按日期命名的导出文件读取时只保留最新 3 份（无日期的文件全保留）；旧导出可直接从仓库删掉，不影响读取。
+- **国内实测记录保留上限。** `CN_PROBE_FEEDBACK` 只保留最近 3 天、最多 10000 条（按时间倒序截断，留最新）。
 
 ## 常见问题
 
@@ -384,14 +392,14 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 <details>
 <summary><b>改了 Actions 变量，订阅没变化？</b></summary>
 
-变量在下一轮对应工作流运行后才生效，可以在 Actions 页手动运行一次。另外确认变量填对了地方：`SUB_RELAY_BONUS_MS`、`SUB_PUBLIC`、`SUB_VERIFIED_DAYS` 这类是 **Pages 环境变量**，填在 Actions 里无效。
+变量在下一轮对应工作流运行后才生效，可以在 Actions 页手动运行一次。另外确认变量填对了地方：`SUB_RELAY_BONUS_MS`、`SUB_VERIFIED_DAYS` 这类是 **Pages 环境变量**，填在 Actions 里无效；`SUB_PUBLIC` 是例外——它填在 GitHub 仓库变量（Settings → Secrets and variables → Actions → Variables，即 `vars.SUB_PUBLIC`），部署时传给 bootstrap 写进运行时 `[vars]` 才持久生效，只填 Pages 仪表盘明文变量会被部署清掉。
 
 </details>
 
 <details>
 <summary><b>`/status` 里 <code>fallbackActive: true</code> 是什么意思？</b></summary>
 
-本次 Update 美国初筛可用节点少于 20 个，为防止候选池被清空，保留了上一次的结果。偶发无需处理；连续出现会触发告警。
+本次 Update 过审节点（美国初筛拿到 Cloudflare trace 的，未过审手动条目不计入）少于 20 个，为防止候选池被清空，保留了上一次的结果。保留旧池不算成功：`LAST_RUN_OK=false`、`updatedAt` 停在上次成功时间、不新建版本快照、也不覆写旧版本快照键（失败轮旧快照不进写入清单，latest 仍指向 KV 里原样保留的旧快照）。旧 `STATUS` 没有可解析的成功时间戳时 `updatedAt` 留空（`/health` 报不健康、`/status` 报 `missing`），不拿本轮时间冒充；旧版本索引不存在或损坏时也不造新的时间戳版本键。偶发无需处理；连续出现会在 `/status` 留痕，连续 3 次触发告警。
 
 </details>
 

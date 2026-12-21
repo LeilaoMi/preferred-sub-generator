@@ -58,9 +58,14 @@ export async function ensurePagesProject({ account, token, project, fetchImpl })
   return { created: true };
 }
 
-export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03" }) {
+export function renderWrangler({ project, kvId, d1Id, d1Name, compatibilityDate = "2026-06-03", vars = {} }) {
   let text = `name = "${project}"\npages_build_output_dir = "public"\ncompatibility_date = "${compatibilityDate}"\n\n[[kv_namespaces]]\nbinding = "SUB_KV"\nid = "${kvId}"\n`;
   if (d1Id) text += `\n[[d1_databases]]\nbinding = "SPEED_DB"\ndatabase_name = "${d1Name}"\ndatabase_id = "${d1Id}"\n`;
+  // P-10: 非密钥变量（如 SUB_PUBLIC=0）要写进 [vars] 持久化，否则 wrangler 部署会清掉只设在仪表盘的明文变量、保护静默失效。
+  const varEntries = Object.entries(vars || {}).filter(([key, value]) => /^[A-Za-z_][A-Za-z0-9_]*$/.test(key) && value !== undefined && value !== null && String(value).trim() !== "");
+  if (varEntries.length > 0) {
+    text += "\n[vars]\n" + varEntries.map(([key, value]) => `${key} = ${JSON.stringify(String(value).trim())}`).join("\n") + "\n";
+  }
   return text;
 }
 
@@ -77,16 +82,34 @@ export async function bootstrap({ env = process.env, fetchImpl = fetch, wrangler
   const committed = await fs.readFile(wranglerPath, "utf8").catch(() => "");
 
   const kv = await ensureKv({ account, token, title: env.KV_TITLE || DEFAULTS.kvTitle, presetId: env.CLOUDFLARE_NAMESPACE_ID, fetchImpl });
+  // P-33 硬保证（Cue 1946）：哈希盐只认部署级环境变量 IP_HASH_SALT（或 SUB_TOKEN），
+  // bootstrap 不再往 KV 写盐——KV 最终一致、没有 CAS，写后回读确认不了各 PoP 读到同一把。
+  // Cue 2030 口径：configured 只认本次 bootstrap 运行 env 里的盐。已提交 wrangler.toml 里
+  // 写了盐也不计入——生成文件只渲染绑定与 SUB_PUBLIC，盐不会被带上部署，计入会误报就绪；
+  // 也绝不把盐写进生成文件（SUB_TOKEN 更是管理 token 本身）。在 Pages 环境变量（机密）里
+  // 配好的盐运行时照常生效，本脚本在 CI 里看不到面板机密，缺席只告警不中断部署。
+  const saltConfigured = [env.IP_HASH_SALT, env.SUB_TOKEN].some((v) => String(v || "").trim().length >= 16);
+  if (!saltConfigured) {
+    console.warn("未在本次运行环境检测到 IP_HASH_SALT/SUB_TOKEN 盐配置（仓库已提交 wrangler.toml 里的盐不计入、也不会随生成文件部署）：请确认已在 Pages 环境变量里配置 IP_HASH_SALT（至少 16 位随机串）并重新部署，两处都不达标时测速/IP 反馈回 503");
+  }
+  const salt = { configured: saltConfigured };
   // 只有原作者账号里才有仓库里写死的 D1 id；复刻者账号查不到会自动新建
   const d1 = await ensureD1({ account, token, name: DEFAULTS.d1Name, fallbackId: env.CLOUDFLARE_NAMESPACE_ID ? readCommitted(committed, "database_id") : "", fetchImpl });
   const pages = env.BOOTSTRAP_PAGES === "1" ? await ensurePagesProject({ account, token, project, fetchImpl }) : { created: false };
 
-  await fs.writeFile(wranglerPath, renderWrangler({ project, kvId: kv.id, d1Id: d1.id, d1Name: DEFAULTS.d1Name, compatibilityDate: readCommitted(committed, "compatibility_date") || undefined }));
+  // SUB_PUBLIC 来源优先级：本次 bootstrap 的环境（deploy 工作流传入的仓库变量 vars.SUB_PUBLIC）> 仓库 wrangler.toml 里已写好的 [vars]
+  const committedSubPublic = (committed.match(/SUB_PUBLIC\s*=\s*"([^"]*)"/) || [])[1] || "";
+  const subPublic = String(env.SUB_PUBLIC || "").trim() || committedSubPublic.trim();
+  const vars = subPublic ? { SUB_PUBLIC: subPublic } : {};
+  if (!subPublic) {
+    console.warn("未检测到 SUB_PUBLIC 持久化配置（仓库变量 vars.SUB_PUBLIC 或 wrangler.toml [vars]）：只设在 Pages 仪表盘的明文变量可能被本次部署清掉，设 SUB_PUBLIC=0 前请同时把它放进仓库变量");
+  }
+  await fs.writeFile(wranglerPath, renderWrangler({ project, kvId: kv.id, d1Id: d1.id, d1Name: DEFAULTS.d1Name, compatibilityDate: readCommitted(committed, "compatibility_date") || undefined, vars }));
   if (env.GITHUB_ENV) {
     await fs.appendFile(env.GITHUB_ENV, `CLOUDFLARE_NAMESPACE_ID=${kv.id}\nPAGES_PROJECT=${project}\n`);
   }
-  console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
-  return { kv, d1, pages, project };
+  console.log(`KV ${kv.created ? "已新建" : "已就绪"}；D1 ${d1.skipped ? "未启用（回传改用 KV）" : d1.assumed ? "沿用仓库写死的 D1 id（未在当前账号核实，请确认属于你的账号）" : d1.created ? "已新建" : "已就绪"}；Pages 项目 ${pages.created ? "已新建" : "已就绪"}`);
+  return { kv, d1, pages, project, vars, salt };
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
