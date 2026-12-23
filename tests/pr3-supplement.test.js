@@ -11,7 +11,7 @@ import {
 } from "../scripts/lib/candidates.js";
 import { buildUpdatePayload } from "../scripts/update-kv.js";
 
-const NOW = Date.parse("2026-12-20T00:00:00Z");
+const NOW = Date.now(); // fixture feedback must stay within the verified-feedback window
 const at = new Date(NOW).toISOString();
 
 import { authReq, makeFb, subEnv } from "./helpers/sub-fixtures.js";
