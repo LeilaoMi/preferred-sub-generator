@@ -70,6 +70,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Run tests with future clock (+30d)
+        run: npm run test:future-clock
+
       - name: Run preflight checks
         run: npm run preflight
 

@@ -409,7 +409,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 ```bash
 npm test                  # 全部单元测试（node --test）
-npm run test:future-clock # 时钟拨快 30 天跑全量测试，防夹具写死日期过期（CI 同步执行）
+npm run test:future-clock # 时钟拨快 30 天跑全量测试，防夹具写死日期过期（CI/Deploy/Update 三工作流同步执行，tests/gate-self-guard.test.js 守门防删）
 npm run preflight         # 部署前检查：必要文件、wrangler.toml、工作流
 npm run validate:sources  # 检查 sources/edge/manual.txt
 ```
