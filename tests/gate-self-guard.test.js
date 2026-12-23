@@ -19,9 +19,13 @@ test("package.json 保留 test 与 test:future-clock 脚本", () => {
 
 for (const wf of ["ci.yml", "deploy-pages.yml", "update.yml"]) {
   test(`${wf} 跑 npm test 与未来时钟门且无 continue-on-error`, () => {
-    const y = read(`.github/workflows/${wf}`);
-    assert.match(y, /run:\s*npm test\b/, `${wf} 缺 npm test 步骤`);
-    assert.match(y, /run:\s*npm run test:future-clock\b/, `${wf} 缺未来时钟门步骤`);
+    // 剥掉注释行再匹配：注释掉步骤不算有门（Codex Luna 审查 #44 抓到的绕法）
+    const y = read(`.github/workflows/${wf}`)
+      .split("\n")
+      .filter((l) => !/^\s*#/.test(l))
+      .join("\n");
+    assert.match(y, /^\s*-?\s*run:\s*npm test\b/m, `${wf} 缺 npm test 步骤`);
+    assert.match(y, /^\s*-?\s*run:\s*npm run test:future-clock\b/m, `${wf} 缺未来时钟门步骤`);
     // 只查测试步骤块：其他步骤（如可选仓 checkout）的 continue-on-error 合法
     const blocks = y.split(/\n(?=\s*- )/);
     for (const b of blocks) {
