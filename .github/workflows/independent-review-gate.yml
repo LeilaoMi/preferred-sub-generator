@@ -1,0 +1,84 @@
+# 独立审查必过检查（服务端门，Leo 2026-12-24 批准连服务端一起做）
+# 安全形状：pull_request_target + issue_comment 均使用 base 分支的 workflow 定义，
+# PR 改不了自己要过的这道门；全程不 checkout PR 代码，只读 API 查评论证据。
+# 判定：纯文档放行；代码/CI 改动须有独立 PASS 绑定当前 head（PR 评论/审查里，
+# 自贴原话或糯米代贴原话署名成员均可；作者自验/CI 绿/CodeRabbit 不算）。
+# ruleset 把 context "independent-review" 设为必过后，服务端拦截合并。
+name: independent-review-gate
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created, edited, deleted]
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+permissions:
+  statuses: write
+  pull-requests: read
+  issues: read
+  contents: read
+concurrency:
+  group: independent-review-gate-${{ github.event.pull_request.number || github.event.issue.number }}
+  cancel-in-progress: true
+jobs:
+  gate:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Judge independent review evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number }}
+        run: |
+          python3 - << 'PY'
+          import json, os, re, subprocess, sys
+          repo, num = os.environ["REPO"], os.environ["PR_NUMBER"]
+          def gh(path):
+              out = subprocess.check_output(["gh", "api", path], text=True)
+              return json.loads(out)
+          pr = gh(f"repos/{repo}/pulls/{num}")
+          head = pr["head"]["sha"]; author = pr["user"]["login"]
+          files = [f["filename"] for f in gh(f"repos/{repo}/pulls/{num}/files?per_page=100")]
+          OWN = {"Leilaomi-agent", "LeilaoMi"}
+          def verdict(ev_author, body):
+              body = body or ""
+              if head[:7] not in body:
+                  return None
+              independent = ev_author != author
+              if not independent and "代贴" in body:
+                  m = re.search(r"代贴原话｜成员：([A-Za-z][\w\-]*)", body) or \
+                      re.search(r"([A-Za-z][\w\-]*)\s*(?:独立审查|结论原文|裁决)", body)
+                  named = m.group(1) if m else None
+                  independent = bool(named and named not in OWN and named != author)
+              if not independent:
+                  return None
+              if re.search(r"\bFAIL\b|不通过|阻塞项[：:]\s*[1-9]", body) and \
+                 not re.search(r"PASS\s*\+\s*NOTES|无阻塞", body):
+                  return "FAIL"
+              return "PASS" if re.search(r"\bPASS\b|通过", body) else None
+          docs_only = files and all(f.lower().endswith((".md", ".txt", ".rst")) for f in files)
+          result = None
+          if docs_only:
+              state, desc = "success", "docs-only, exempt"
+          else:
+              evidence = [(c["user"]["login"], c.get("body"))
+                          for c in gh(f"repos/{repo}/issues/{num}/comments?per_page=100")]
+              evidence += [(r["user"]["login"], r.get("body"))
+                           for r in gh(f"repos/{repo}/pulls/{num}/reviews?per_page=100")]
+              for a, b in evidence:
+                  v = verdict(a, b)
+                  if v:
+                      result = v
+              if result == "PASS":
+                  state, desc = "success", f"independent PASS bound to {head[:7]}"
+              elif result == "FAIL":
+                  state, desc = "failure", f"independent FAIL on {head[:7]} not superseded"
+              else:
+                  state, desc = "failure", f"no independent PASS bound to {head[:7]}"
+          subprocess.check_call(["gh", "api", f"repos/{repo}/statuses/{head}",
+              "-f", f"state={state}", "-f", "context=independent-review",
+              "-f", f"description={desc[:140]}"])
+          print(state, desc)
+          PY
