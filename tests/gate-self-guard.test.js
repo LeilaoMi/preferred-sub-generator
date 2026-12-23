@@ -13,7 +13,7 @@ const read = (p) => readFileSync(join(root, p), "utf8");
 test("package.json 保留 test 与 test:future-clock 脚本", () => {
   const pkg = JSON.parse(read("package.json"));
   assert.ok(pkg.scripts?.test, "scripts.test 缺失");
-  assert.match(pkg.scripts?.["test:future-clock"] ?? "", /future-clock\.cjs/);
+  assert.equal(pkg.scripts?.["test:future-clock"], "node --require ./tests/helpers/future-clock.cjs --test");
   assert.ok(existsSync(join(root, "tests/helpers/future-clock.cjs")), "future-clock.cjs 缺失");
 });
 
@@ -31,6 +31,8 @@ for (const wf of ["ci.yml", "deploy-pages.yml", "update.yml"]) {
     for (const b of blocks) {
       if (/run:\s*npm (test|run test:future-clock)\b/.test(b)) {
         assert.doesNotMatch(b, /continue-on-error:\s*true/, `${wf} 测试步骤不许 continue-on-error`);
+        assert.doesNotMatch(b, /^\s*if:/m, `${wf} 测试步骤不许 if 条件跳过`);
+        assert.doesNotMatch(b, /\|\|\s*true|;\s*true\b/, `${wf} 测试步骤不许 || true 吞失败`);
       }
     }
   });
