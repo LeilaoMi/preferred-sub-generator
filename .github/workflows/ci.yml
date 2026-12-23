@@ -21,5 +21,10 @@ jobs:
         with:
           node-version: 24
       - run: npm test
+      # 防时间炸弹：夹具写死日期、被测代码读真实时钟时当下全绿、过期才挂
+      # 生产定时任务（2026-10-20、2026-12-23 各一次）。拨快 30 天再跑一遍，
+      # 这类夹具在合并前就会红。见 tests/helpers/future-clock.cjs。
+      - name: Run tests with future clock (+30d)
+        run: npm run test:future-clock
       - run: npm run preflight
       - run: npm run validate:sources

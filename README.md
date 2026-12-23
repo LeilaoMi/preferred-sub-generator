@@ -330,7 +330,7 @@ Globalping 的国内探针多在家宽或机房，不等于你的手机线路。
 | China Probe (Globalping)（`china-probe.yml`） | 定时 + 手动 | 每小时的第 13 分触发，脚本按 100 分钟最小间隔跳过，实际约每 2 小时一轮 | 国内三网实测、合并手机实测、更新国内快照 |
 | China Host Check (Globalping)（`china-host.yml`） | 定时 + 手动 | 03:50、09:50、15:50、21:50 | 域名体检、IP × 域名组合测、告警 |
 | Deploy to Cloudflare Pages（`deploy-pages.yml`） | push 到 `main`（先测试、通过才部署）+ 手动 | — | 锁定版本部署 `public/` 与 `functions/` |
-| CI（`ci.yml`） | 每次 push / PR | — | `npm test`、`preflight`、`validate:sources` |
+| CI（`ci.yml`） | 每次 push / PR | — | `npm test`、拨快 30 天时钟再跑一遍全量测试（防夹具写死日期过期）、`preflight`、`validate:sources` |
 | Security（`security.yml`） | push 到 `main` / PR | — | gitleaks、semgrep、trivy、zizmor、依赖审查、Biome |
 
 China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
@@ -409,6 +409,7 @@ China Probe 与 China Host Check 共用一个并发组，不会同时写 KV。
 
 ```bash
 npm test                  # 全部单元测试（node --test）
+npm run test:future-clock # 时钟拨快 30 天跑全量测试，防夹具写死日期过期（CI 同步执行）
 npm run preflight         # 部署前检查：必要文件、wrangler.toml、工作流
 npm run validate:sources  # 检查 sources/edge/manual.txt
 ```

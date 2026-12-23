@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "test": "node --test",
+    "test:future-clock": "node --require ./tests/helpers/future-clock.cjs --test",
     "preflight": "node scripts/preflight.js",
     "validate:sources": "node scripts/validate-sources.js"
   }
